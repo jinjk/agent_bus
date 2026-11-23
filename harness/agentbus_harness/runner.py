@@ -37,6 +37,7 @@ class TaskTools:
         self.task = task
         self.root = task.workspace / f"attempt-{task.attempt}"
         self.failure: tuple[str, bool] | None = None
+        self.parked = asyncio.Event()
         self.lock = asyncio.Lock()
         self.server = FastMCP("agentbus-task", stateless_http=True, json_response=True)
         for tool in (
@@ -44,6 +45,11 @@ class TaskTools:
             self.pull_document,
             self.publish_result,
             self.report_progress,
+            self.request_recheck,
+            self.communication_history,
+            self.list_session_rechecks,
+            self.reply_to_recheck,
+            self.list_role_status,
             self.fail_task,
             self.lineage,
         ):
@@ -105,13 +111,50 @@ class TaskTools:
                 raise ToolError("Unable to read or publish the output") from None
             return result.ref
 
-    async def report_progress(self, note: str) -> dict[str, bool]:
+    async def report_progress(
+        self, note: str, activity: str | None = None
+    ) -> dict[str, bool]:
         """Save a bounded progress note for this attempt."""
         try:
-            await self.task.transition("progress", {"note": note[:500]})
+            payload = {"note": note[:500]}
+            if activity is not None:
+                payload["activity"] = activity
+            await self.task.transition("progress", payload)
         except RegistryError as exc:
             raise ToolError(exc.code) from None
         return {"recorded": True}
+
+    async def request_recheck(self, category: str, question: str) -> dict[str, Any]:
+        """Park this task and ask the original sender to review unclear or risky instructions."""
+        try:
+            result = await self.task.request_recheck(category, question)
+        except RegistryError as exc:
+            raise ToolError(exc.code) from None
+        self.parked.set()
+        return result
+
+    async def communication_history(self) -> list[dict]:
+        """Read this task's shared Markdown communication, not private memory."""
+        return await self.task.communication_history()
+
+    async def list_role_status(self, role: str) -> dict:
+        """List workers and their reported task activity for a role."""
+        return await self.task.agent.role_status(role)
+
+    async def list_session_rechecks(self) -> dict:
+        """Read pending questions addressed to this agent session."""
+        return await self.task.session_rechecks()
+
+    async def reply_to_recheck(self, message_id: str, answer: str) -> dict:
+        """Reply to a question addressed to this agent session."""
+        inbox = await self.task.session_rechecks()
+        for item in inbox["items"] or []:
+            event = item["envelope"]
+            if event["message_id"] == message_id:
+                return await self.task.agent.reply_recheck(
+                    event["task_id"], message_id, answer
+                )
+        raise ToolError("Recheck is not pending for this session")
 
     def fail_task(self, reason: str, retryable: bool = True) -> dict[str, bool]:
         """Report failure for the worker to record when the harness exits."""
@@ -197,15 +240,20 @@ class StubRunner:
                 env=env,
                 start_new_session=True,
             )
+            exited = asyncio.create_task(child.wait())
+            parked = asyncio.create_task(tools.parked.wait())
             try:
-                await child.wait()
+                await asyncio.wait(
+                    (exited, parked), return_when=asyncio.FIRST_COMPLETED
+                )
             finally:
+                parked.cancel()
                 if child.returncode is None:
                     try:
                         os.killpg(child.pid, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
-                    await child.wait()
+                await asyncio.gather(exited, parked, return_exceptions=True)
         if tools.failure is not None:
             reason, retryable = tools.failure
             raise (RuntimeError(reason) if retryable else PermanentError(reason))

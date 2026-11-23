@@ -31,6 +31,8 @@
         "result.published",
         "task.accepted",
         "task.progress",
+        "task.recheck.requested",
+        "task.recheck.replied",
         "task.failed",
         "task.cancel"
       ]
@@ -283,6 +285,38 @@
         "properties": {
           "payload": {
             "$ref": "events/task.progress.v1.json"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.recheck.requested"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "events/task.recheck.requested.v1.json"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "type": {
+            "const": "task.recheck.replied"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "payload": {
+            "$ref": "events/task.recheck.replied.v1.json"
           }
         }
       }

@@ -3,7 +3,7 @@
 Source: [agent-message-bus-design.md](../agent-message-bus-design.md) (baseline v0.2).
 This plan turns the design into buildable work. Each component has its own file.
 
-See [implementation status](status.md) for what is runnable and what remains.
+See [implementation status](status.md) for what is runnable and [change plans](../doc/changes/README.md) for upcoming work.
 
 | File | Component |
 |---|---|
@@ -35,15 +35,16 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 | D9 | Stale policy | The registry flags dependents and notifies owners. It never auto-regenerates or re-points references. Staleness is cleared by the owner publishing a new revision that cites the newer source, or by an explicit `dismiss`. |
 | D10 | Auth model | Per-agent API credential for the registry (bearer token). Per-agent NATS credentials with subject ACLs generated from memberships. Agents never hold S3 keys; they use short-lived presigned URLs issued by the registry. |
 | D11 | Language split | The registry is Go. The SDK is Python first (reference), then Go, then Java. JSON Schema is the language-neutral source of truth. |
-| D12 | Roles per agent | An agent holds exactly one role per project (`project_members` is unique on project and agent). A worker process binds exactly one membership: one role consumer, one direct consumer, one local directory. A participant needing several roles in a project registers one agent ID per role. The alternative (multi-role agents with a role token in the direct subject) was rejected for the MVP because it diversifies the local environment and makes direct addressing ambiguous. |
-| D13 | Agent harness integration | Harnesses (Copilot, Claude Code, Codex) are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions are rendered statically into the local directory; each task runs in a fresh conversation (07 §3). |
+| D12 | Roles, workers and runners | An agent holds exactly one role per project (`project_members` is unique on project and agent). A worker is the role instance backed by that membership; its runner serves that one membership, with one role consumer, one direct consumer and one local directory. A participant needing several roles in a project registers one agent ID per role. |
+| D13 | Agent harness integration | Harnesses (Copilot, Claude Code, Codex) are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions are rendered statically into the local directory; each new task gets its own conversation (07 §3). |
+| D14 | Worker sessions and rechecks (planned) | A bound task retains its worker and its own session. One task executes at a time per worker; a recheck parks that session and releases the slot. A reply is routed by task ID and queues resumption. A replacement runner for the same worker can recover recorded history. Role status lists each worker and its tasks. See the [design](../agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned). |
 
 ## 2. Repository layout
 
 ```text
 agent_bus/
 ├── agent-message-bus-design.md
-├── plan/
+├── design/
 ├── deploy/                  # docker-compose, nats.conf, minio bootstrap, .env.example
 ├── schemas/                 # JSON Schema 2020-12 + conformance vectors (shared by all languages)
 │   ├── document.frontmatter.v1.json
@@ -105,4 +106,4 @@ M0 Contracts ──► M1 Infra ──► M2 Registry core ──► M3 Publish 
 - Approval / supersession workflow for revisions (the MVP has only stale flag + dismiss).
 - A real IdP/OIDC for human users (the MVP uses admin API keys).
 - Which harness gets the first real adapter, and the sandbox technology for unattended harness runs.
-- Long-lived harness sessions through a harness SDK (the MVP starts a fresh process per task).
+- How adapters expose opaque session references for routing. The bus provides shared Markdown history for continuation, not native session or memory restoration.

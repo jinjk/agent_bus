@@ -148,6 +148,12 @@ idempotency_keys(key text, agent_id text, request_hash bytea, response jsonb, cr
 audit_log(id, at, agent_id, action, project_id, target, detail jsonb)
 ```
 
+### Planned worker-session extension (D14)
+
+Use the project membership as the basis for worker identity. Persist the task-to-worker binding, current runner generation and opaque agent session references needed for routing. Atomically enforce one executing session per worker across claims, resumes and session wake-ups. Parked sessions have no execution lease. Add `waiting_for_recheck`, one outstanding recheck per task and durable reply routing. The `max_concurrency` field above is not a concurrency setting for this extension.
+
+For each task communication, index its immutable Markdown revision by project, task, message ID, reply correlation, and applicable sender and recipient session references. Keep the original associations when a session reference changes. Use the existing exact input and output revision links where applicable; do not duplicate a published artifact to record a second relationship. Store no agent memory, memory pointer, or native transcript in the registry or artifact store.
+
 ## 3. Integrity rules implemented in the DB
 
 1. **Immutability:** a `BEFORE UPDATE OR DELETE` trigger on `document_revisions` allows only `reserved→published` and `reserved→abandoned`, and sets `checksum_sha256`, `size_bytes` and `published_at` at publish. It rejects every change once published. `document_dependencies` and `document_attachments` are append-only once the revision is published.

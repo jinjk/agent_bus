@@ -85,6 +85,10 @@ The envelope may use `from`/`to` as the design's shorthand strings in examples. 
 
 Rules: `document` is mandatory for `inference.*` and `result.published`. `in_reply_to` is mandatory for `inference.completed` and `task.failed`. The `to` form is validated against the subject it is published on. A worker treats `to.role` on an `inference.request` as an assertion: it must equal the role of the worker's membership, otherwise the message is terminated and the task failed (05 §4). An agent-addressed request needs no role, because the agent has exactly one role in the project (D12). The envelope is JSON with a maximum size of 64 KiB.
 
+### Planned task-recheck messages (D14)
+
+Reuse the required envelope `task_id` for the affected task. The recheck references the triggering dispatch in `in_reply_to`; the response references the recheck message. Route to the original sender's task session when available, otherwise to the sender's durable inbox. Define and version new event types before rolling out the feature: existing validators reject unknown event types. This does not change document front matter.
+
 ## 3. Identifier rules
 
 | ID | Pattern | Allocated by |

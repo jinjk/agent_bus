@@ -32,7 +32,7 @@ Defined in `deploy/nats/streams.json`, applied idempotently.
 
 | Consumer | Type | Config |
 |---|---|---|
-| `role-{project}-{role}` on `TASKS` | **Durable pull**, shared by all agents of the role (competing workers) | `filter_subject=project.{p}.role.{r}.request`, `ack_policy=explicit`, `ack_wait=60s` (extended with `InProgress` while working), `max_deliver=5`, `max_ack_pending = Σ max_concurrency of online members` (cap), `backoff=[5s,30s,2m,5m]`, `deliver_policy=all` |
+| `role-{project}-{role}` on `TASKS` | **Durable pull**, shared by all agents of the role (competing workers) | `filter_subject=project.{p}.role.{r}.request`, `ack_policy=explicit`, `ack_wait=60s` (extended with `InProgress` while working), `max_deliver=5`, bounded `max_ack_pending` across the consumer, `backoff=[5s,30s,2m,5m]`, `deliver_policy=all` |
 | `agent-{project}-{agent}` on `DIRECT` | Durable pull, one per agent per project | `filter_subject=project.{p}.agent.{a}.message`, same ack settings |
 | `evt-{project}-{agent}-{type}` on `EVENTS` | Durable pull, created by SDK subscription request | `filter_subject` for the types the agent asked for; allowed only for the member's project |
 
@@ -46,7 +46,7 @@ Rules:
 
 ## 4. Delivery semantics and ack protocol
 
-1. Worker fetches the request (`Fetch(batch=min(free_slots, N))`) so its in-flight count never exceeds `max_concurrency`.
+1. A worker fetches an execution request when its execution slot is free. The current SDK processes one delivery at a time; the D14 design keeps one executing session per worker.
 2. Validate the envelope and schema, and check that `to.role` (when present) equals the worker's bound role. A malformed or mis-addressed message is acked-and-terminated (`Term`) and a `task.failed` with an error is sent, so it is not redelivered forever.
 3. `POST …/attempts` to the registry (idempotent on task + agent). Outcomes:
    - `201` / existing own attempt → proceed
@@ -57,6 +57,10 @@ Rules:
 7. Cancel: a `task.cancel` on the agent subject sets a cancellation flag the task context exposes (`task.cancelled`). The handler decides when to stop.
 
 Dedup: the SDK keeps a bounded in-memory LRU of recent `message_id`s as a fast path. The authoritative dedup is the registry's attempt logic and `request_id`.
+
+### D14 (planned): delivery after a worker binds a task
+
+The shared role consumer handles initial routing, not reassignment. Route resumes to the bound worker, and use the registry's dispatch and runner-generation checks to reject stale deliveries. Persist the pause and recheck outbox event before acknowledging the original dispatch; do not hold its JetStream message open while waiting for an answer. Persist rechecks in a durable mailbox so a sender can still answer if the source session closes. A queued resume waits for the worker's execution slot.
 
 ## 5. Who may publish what
 
@@ -85,4 +89,4 @@ Direct agent-to-agent messages and quick request/reply (Core) use the `project.{
 - [ ] Integration tests: single delivery to exactly one of N workers, broadcast to two roles, offline agent drains, redelivery after crash, `max_deliver` exhaustion, NATS restart while the outbox holds events
 - [ ] Doc: `deploy/nats/README.md` with a subject / stream / consumer diagram
 
-**Done when:** with 3 planner workers and 100 requests, each request is processed by exactly one worker, none is lost across a NATS restart, and per-worker in-flight never exceeds `max_concurrency`.
+**Done when:** with 3 planner workers and 100 requests, each request is processed by exactly one worker, none is lost across a NATS restart, and no worker executes two tasks at once.

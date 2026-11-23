@@ -31,6 +31,7 @@ Permission model: effective permissions = union of the default `permissions` of 
 Rules (all tested):
 - Every endpoint resolves `(token → agent) × (project_id) → permissions` before any other work. Cross-project access returns 404, not 403, to avoid leaking existence.
 - `task.execute` is checked against the task's `assigned_role` / `assigned_agent`. An agent can't complete another agent's attempt.
+- Planned worker sessions (D14): authorize execution writes against the bound worker, current runner generation and active session/attempt. Derive the recheck recipient from the authenticated source of the original request; authorize replies against that source. Apply project and recipient permissions to stored Markdown communication history. Status must not include message bodies or private agent memory.
 - Authorization is based on the authenticated identity and registry state only, **never on document content or the `to` field**. Content is untrusted (design §8).
 
 ## 3. NATS ACLs (generated from memberships)

@@ -62,6 +62,10 @@ Errors use RFC 7807 problem+json with a stable `code` field. Mutating calls acce
 | `GET /projects/{pid}/staleness?agent=&state=open` | Open stale items for an agent |
 | `POST /projects/{pid}/staleness/dismiss` | Owner dismisses with a note |
 
+### Planned worker-session operations (D14)
+
+Add authorized operations to request a recheck, read the sender's inbox, respond and list role status. Persist pause/reply, inbox and outbox changes in one transaction. A recheck ends the active turn without recording a failure; a valid reply queues a turn for the same worker and session without taking a slot from an executing task. The read-only status view lists workers and their tasks with liveness, task lifecycle, reported activity and update timestamps. The existing REST contract does not expose these operations yet.
+
 ### Ops
 `GET /healthz`, `GET /readyz` (DB + NATS + S3 checks), `GET /metrics`.
 

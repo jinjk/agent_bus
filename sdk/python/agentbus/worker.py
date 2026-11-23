@@ -5,6 +5,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
 import nats
 from nats.errors import TimeoutError as NatsTimeout
@@ -29,6 +30,40 @@ class TaskContext:
         self.workspace = workspace / ".agentbus" / task["task_id"]
         self.result: Ref | None = None
         self.cancelled = False
+        self.parked = False
+        self.session_ref: str | None = None
+
+    async def request_recheck(self, category: str, question: str) -> dict:
+        result = await self.transition(
+            "recheck", {"category": category, "question": question}
+        )
+        self.parked = True
+        return result
+
+    async def bind_session(self, session_ref: str) -> dict:
+        bound = await self.transition("session", {"session_ref": session_ref})
+        self.session_ref = bound["session_ref"]
+        return bound
+
+    async def session_rechecks(self) -> dict:
+        if self.session_ref is None:
+            return {"items": []}
+        query = urlencode(
+            {"session_ref": self.session_ref, "parent_task_id": self.task["task_id"]}
+        )
+        return await self.agent.request("GET", f"{self.agent.prefix}/rechecks?{query}")
+
+    async def communication_history(self) -> list[dict]:
+        items: list[dict] = []
+        params = "?limit=100"
+        while True:
+            page = (await self.agent.request("GET", f"{self.path}/history{params}"))[
+                "items"
+            ]
+            items.extend(page or [])
+            if not page or len(page) < 100:
+                return items
+            params = f"?limit=100&after={page[-1]['message_id']}"
 
     async def pull_document(self, ref: Ref | None = None) -> Document:
         return await self.agent.get_document(self.inputs[0] if ref is None else ref)
@@ -115,8 +150,12 @@ class Worker:
             else {}
         )
         connection = await nats.connect(cfg.nats_url, **options)
-        heartbeat = asyncio.create_task(self._heartbeat())
+        heartbeat = None
         try:
+            if agent.handler is not None:
+                registration = await agent.request("POST", agent.prefix + "/runner", {})
+                agent._runner_generation = registration["generation"]
+            heartbeat = asyncio.create_task(self._heartbeat())
             js = connection.jetstream()
             subscriptions = [
                 await js.pull_subscribe_bind(
@@ -130,6 +169,8 @@ class Worker:
                     )
                 )
             while True:
+                if heartbeat.done():
+                    heartbeat.result()
                 for subscription in subscriptions:
                     try:
                         messages = await subscription.fetch(1, timeout=1)
@@ -147,12 +188,26 @@ class Worker:
                             )
                             await message.nak(delay=2)
         finally:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
+            if heartbeat is not None:
+                heartbeat.cancel()
+                await asyncio.gather(heartbeat, return_exceptions=True)
+            if agent._runner_generation is not None:
+                try:
+                    await agent.request("POST", agent.prefix + "/runner/release", {})
+                except RegistryError:
+                    log.warning("Could not release runner lease; it will expire")
+            agent._runner_generation = None
             await connection.close()
 
     async def _heartbeat(self) -> None:
         while True:
+            if self.agent._runner_generation is not None:
+                try:
+                    await self.agent.request("POST", self.agent.prefix + "/runner", {})
+                except RegistryError as exc:
+                    if exc.status < 500:
+                        raise
+                    log.warning("Runner lease renewal failed")
             try:
                 await self.agent.request(
                     "POST", f"/agents/{self.agent.config.agent_id}/heartbeat", {}
@@ -193,6 +248,9 @@ class Worker:
                 "POST", path + "/attempts", {"message_id": event.message_id}
             )
         except RegistryError as exc:
+            if exc.code in ("WorkerBusy", "RunnerConflict"):
+                await message.nak(delay=2)
+                return
             if exc.status == 409:
                 await message.ack()
                 return
@@ -206,13 +264,20 @@ class Worker:
             - datetime.fromisoformat(attempt["started_at"])
         ).total_seconds()
         context = TaskContext(agent, task, attempt["attempt"], role, workspace)
+        context.session_ref = attempt.get("session_ref")
         try:
             result = task.get("result")
             if result is None:
                 await self._run_handler(message, context, member)
-                result = context.result or (await agent.request("GET", path)).get(
-                    "result"
+                state = await agent.request("GET", path)
+                current = next(
+                    (a for a in state["attempts"] if a["attempt"] == context.attempt),
+                    None,
                 )
+                if context.parked or (current and current["outcome"] == "parked"):
+                    await message.ack()
+                    return
+                result = context.result or state.get("result")
             if result is None:
                 raise RuntimeError("handler exited without a result")
             await context.transition(
@@ -228,13 +293,14 @@ class Worker:
                 raise
             await context.transition("fail", {"error": exc.code, "retryable": False})
         except Exception as exc:
-            await context.transition(
-                "fail",
-                {
-                    "error": type(exc).__name__,
-                    "retryable": not isinstance(exc, PermanentError),
-                },
-            )
+            if not context.parked:
+                await context.transition(
+                    "fail",
+                    {
+                        "error": type(exc).__name__,
+                        "retryable": not isinstance(exc, PermanentError),
+                    },
+                )
         await message.ack()
 
     async def _run_handler(

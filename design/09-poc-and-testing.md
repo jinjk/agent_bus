@@ -37,7 +37,7 @@ Step 8 uses the stub harness in CI. A real harness (07 §3.3) is a manual smoke 
 
 | # | Scenario | Expected result |
 |---|---|---|
-| F1 | Planner crashes mid-task (SIGKILL) after fetch | Lease expires, the task is redelivered and completed by the other worker. One result only. |
+| F1 | Planner crashes mid-task (SIGKILL) after fetch | In the current retry design another worker can claim the retry. Under D14, a replacement runner for the same worker recovers the bound session. One result only in either case. |
 | F2 | Planner crashes after `publish` but before `complete`/ack | The redelivered attempt finds its existing published result (via `request_id`/idempotency) and completes without producing a second revision. |
 | F3 | Duplicate delivery of the same `inference.request` | The second worker gets 409 `LeaseConflict`, acks and drops. No duplicate output. |
 | F4 | Worker offline when the request is created | The message waits in `TASKS`. When the worker returns, it processes it. Agent status shows offline meanwhile. Messages in its `DIRECT` stream are drained on reconnect. |
@@ -55,6 +55,12 @@ Step 8 uses the stub harness in CI. A real harness (07 §3.3) is a manual smoke 
 | F16 | Harness hangs (stub sleeps forever) | Progress heartbeats stop at the deadline, the process group is killed, and the attempt fails as retryable. The lease is not extended indefinitely. |
 | F17 | Harness killed after `publish_result`, before exit | On redelivery the runner's pre-check finds the recorded result and completes without launching the harness. One revision only. |
 | F18 | Request addressed to a role other than the worker's | The message is terminated, `task.failed` is sent, and no attempt is started. The registry never holds two roles for one agent in a project: a second assignment replaces the first. |
+
+### Planned worker-session scenarios (D14)
+
+- Pause task A for recheck, then run task B on the same worker in a separate session. Deliver A's reply while B runs: A queues without interrupting B and resumes under the same task and session IDs. Competing claims, resumes and session wake-ups never run two task sessions on that worker.
+- Deliver a recheck to the original sender's session when routable and to its durable inbox otherwise. Duplicate replies are harmless; unauthorized replies are rejected and a late reply cannot revive a terminal task.
+- Replace a failed runner for the same worker: retrieve the ordered Markdown communication history without agent memory, leave unresolved rechecks parked and reject stale writes. Verify the history remains linked to the task and original session references after session replacement or task completion. Verify role status across multiple workers, including idle workers and unavailable workers with open tasks.
 
 ## 4. Security and hostile-input tests
 

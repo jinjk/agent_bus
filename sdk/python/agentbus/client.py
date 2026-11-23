@@ -97,6 +97,7 @@ class Agent:
         self.handler = None
         self.handler_role = None
         self.events: dict[str, Callable[[EventEnvelope], Awaitable[None]]] = {}
+        self._runner_generation: str | None = None
 
     async def __aenter__(self) -> Agent:
         return self
@@ -114,6 +115,8 @@ class Agent:
         key: str | None = None,
     ) -> dict:
         headers = {"Authorization": f"Bearer {self.config.token}"}
+        if self._runner_generation is not None:
+            headers["X-AgentBus-Runner"] = self._runner_generation
         if method != "GET":
             headers["Idempotency-Key"] = key or uuid.uuid4().hex
         for retry in range(3):
@@ -142,6 +145,27 @@ class Agent:
 
     async def membership(self) -> dict:
         return await self.request("GET", self.prefix + "/members/me")
+
+    async def role_status(self, role: str) -> dict:
+        return await self.request("GET", f"{self.prefix}/roles/{role}/status")
+
+    async def recheck_inbox(self) -> dict:
+        return await self.request("GET", f"{self.prefix}/rechecks")
+
+    async def reply_recheck(
+        self,
+        task_id: str,
+        message_id: str,
+        answer: str,
+        *,
+        input_ref: Ref | None = None,
+    ) -> dict:
+        body: dict[str, Any] = {"answer": answer}
+        if input_ref is not None:
+            body["input"] = input_ref
+        return await self.request(
+            "POST", f"{self.prefix}/tasks/{task_id}/rechecks/{message_id}/reply", body
+        )
 
     def revision_path(self, ref: Ref) -> str:
         return self.prefix + f"/documents/{ref['id']}/revisions/{ref['revision']}"

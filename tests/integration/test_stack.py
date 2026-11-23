@@ -175,7 +175,7 @@ async def test_fan_in_retries_and_lease_ownership():
         )
         assert response["status"] == "pending"
 
-        @other.task("planner")
+        @planner.task("planner")
         async def handler(ctx: TaskContext):
             assert ctx.attempt == 2
             assert len(ctx.inputs) == 2
@@ -183,7 +183,7 @@ async def test_fan_in_retries_and_lease_ownership():
                 subject="Fan-in result", content="Both versions were pinned."
             )
 
-        worker = asyncio.create_task(other.run())
+        worker = asyncio.create_task(planner.run())
         try:
             completed = await wait_task(manager, task["task_id"])
             assert sorted(attempt["outcome"] for attempt in completed["attempts"]) == [
@@ -192,7 +192,8 @@ async def test_fan_in_retries_and_lease_ownership():
             ]
             result = await manager.get_document(completed["result"])
             assert {
-                tuple(sorted(ref.items())) for ref in result.metadata["history"]
+                tuple(sorted(ref.model_dump().items()))
+                for ref in result.metadata["history"]
             } == {tuple(sorted(ref.items())) for ref in (first.ref, other_ref)}
         finally:
             worker.cancel()
@@ -241,7 +242,9 @@ async def test_mcp_harness(mode):
                 )
                 result = await manager.get_document(finished["result"])
                 assert result.metadata["from"] == "planner"
-                assert result.metadata["history"] == [requirement.ref]
+                assert [ref.model_dump() for ref in result.metadata["history"]] == [
+                    requirement.ref
+                ]
                 assert result.metadata["task_id"] == task["task_id"]
                 assert "# Stub result" in result.body
         finally:
@@ -253,7 +256,7 @@ async def test_published_result_survives_lease_expiry():
     async with (
         Agent(demo_config("manager-1")) as manager,
         Agent(demo_config("planner-1")) as planner,
-        Agent(demo_config("planner-2")) as replacement,
+        Agent(demo_config("planner-1")) as replacement,
     ):
         requirement = await manager.create_requirement(
             "Lease expiry after publish", "A pinned input"
@@ -292,3 +295,153 @@ async def test_published_result_survives_lease_expiry():
         finally:
             worker.cancel()
             await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_recheck_parks_only_one_task():
+    async with (
+        Agent(demo_config("manager-1")) as manager,
+        Agent(demo_config("planner-1")) as planner,
+        Agent(demo_config("planner-2")) as other,
+    ):
+        requirement = await manager.create_requirement("Recheck flow", "Pinned input")
+        ids = {}
+        second_running, finish_second = asyncio.Event(), asyncio.Event()
+        invocations = []
+
+        @planner.task("planner")
+        async def handler(ctx: TaskContext):
+            task_id = ctx.task["task_id"]
+            if task_id not in ids.values():
+                await ctx.publish_result(subject="Previous task", content="# Complete")
+                return
+            invocations.append(task_id)
+            if ctx.task["subject"] == "Needs review":
+                if ctx.attempt == 1:
+                    await ctx.bind_session("review-session")
+                    await ctx.request_recheck("unclear", "Which output is expected?")
+                    return
+                assert ctx.session_ref == "review-session"
+                history = await ctx.communication_history()
+                assert any("Use Markdown." in entry["markdown"] for entry in history)
+            else:
+                await ctx.transition("progress", {"activity": "implementing"})
+                second_running.set()
+                await finish_second.wait()
+            await ctx.publish_result(subject="Finished", content="# Complete")
+
+        for name in ("Needs review", "Other task"):
+            task = await manager.delegate(
+                trace_id=requirement.metadata["trace_id"],
+                assigned_agent="planner-1",
+                subject=name,
+                inputs=[requirement.ref],
+                max_attempts=1,
+            )
+            ids[name] = task["task_id"]
+        worker = asyncio.create_task(planner.run())
+        try:
+            await asyncio.wait_for(second_running.wait(), timeout=20)
+            first = ids["Needs review"]
+            second = ids["Other task"]
+            inbox = (await manager.recheck_inbox())["items"]
+            question = next(
+                item["envelope"]
+                for item in inbox
+                if item["envelope"]["task_id"] == first
+            )
+            status = (await manager.role_status("planner"))["workers"]
+            tasks = next(
+                item["tasks"] for item in status if item["worker_id"] == "planner-1"
+            )
+            tracked = {item["task_id"]: item for item in tasks}
+            assert tracked[first]["status"] == "waiting_for_recheck"
+            assert tracked[second]["activity"] == "implementing"
+            with pytest.raises(RegistryError, match="Forbidden"):
+                await other.reply_recheck(
+                    first, question["message_id"], "Not authorized"
+                )
+            await manager.reply_recheck(first, question["message_id"], "Use Markdown.")
+            with pytest.raises(RegistryError, match="RecheckClosed"):
+                await manager.reply_recheck(first, question["message_id"], "Duplicate")
+            assert invocations == [first, second]
+            finish_second.set()
+            completed = await wait_task(manager, first)
+            assert completed["bound_worker_id"] == "planner-1"
+            assert [
+                a["outcome"]
+                for a in sorted(completed["attempts"], key=lambda a: a["attempt"])
+            ] == [
+                "parked",
+                "succeeded",
+            ]
+            history = await manager.request(
+                "GET",
+                f"{manager.prefix}/tasks/{first}/history?session_ref=review-session",
+            )
+            assert any(
+                item["envelope"]["in_reply_to"] == question["message_id"]
+                for item in history["items"]
+                if item["envelope"]["type"] == "task.recheck.replied"
+            )
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+
+async def test_recheck_keeps_binding_after_runner_replacement():
+    async with (
+        Agent(demo_config("manager-1")) as manager,
+        Agent(demo_config("planner-1")) as original,
+        Agent(demo_config("planner-1")) as replacement,
+    ):
+        requirement = await manager.create_requirement("Runner replacement", "Pinned")
+        task = await manager.delegate(
+            trace_id=requirement.metadata["trace_id"],
+            assigned_role="planner",
+            subject="Recover a parked task",
+            inputs=[requirement.ref],
+        )
+        task_id = task["task_id"]
+        path = f"{manager.prefix}/tasks/{task_id}"
+        runner_path = f"{manager.prefix}/runner"
+        original._runner_generation = (await original.request("POST", runner_path, {}))[
+            "generation"
+        ]
+        attempt = await original.request("POST", f"{path}/attempts", {})
+        attempt_path = f"{path}/attempts/{attempt['attempt']}"
+        await original.request(
+            "POST", attempt_path + "/session", {"session_ref": "old"}
+        )
+        message = await original.request(
+            "POST",
+            attempt_path + "/recheck",
+            {"category": "risk", "question": "Review?"},
+        )
+        await original.request("POST", runner_path + "/release", {})
+        replacement._runner_generation = (
+            await replacement.request("POST", runner_path, {})
+        )["generation"]
+        try:
+            assert (await replacement.request("GET", path))[
+                "status"
+            ] == "waiting_for_recheck"
+            await manager.reply_recheck(task_id, message["message_id"], "Proceed")
+            with pytest.raises(RegistryError, match="RunnerConflict"):
+                await original.request("POST", f"{path}/attempts", {})
+            resumed = await replacement.request("POST", f"{path}/attempts", {})
+            assert resumed["session_ref"] == "old"
+            resumed_path = f"{path}/attempts/{resumed['attempt']}"
+            with pytest.raises(RegistryError, match="LeaseConflict"):
+                await original.request("POST", resumed_path + "/progress", {})
+            await replacement.request(
+                "POST", resumed_path + "/session", {"session_ref": "new"}
+            )
+            history = await replacement.request(
+                "GET", path + "/history?session_ref=old"
+            )
+            assert message["message_id"] in {
+                item["message_id"] for item in history["items"]
+            }
+        finally:
+            await manager.request("POST", path + "/cancel", {"reason": "Test cleanup"})
+            await replacement.request("POST", runner_path + "/release", {})

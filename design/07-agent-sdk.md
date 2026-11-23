@@ -28,7 +28,7 @@ Each transport adapter has an interface and an in-memory fake, so handler code a
 
 ### 2.1 Identity and configuration
 - Load `AGENTBUS_*` env / file config. Authenticate to the registry with a bearer token and to NATS with the issued credentials. Token refresh, if tokens expire.
-- `Agent(agent_id, project_id, capabilities=[...], max_concurrency=N)`. One `Agent` instance is one worker bound to one project membership (D12). On `start()` it registers or verifies, begins heartbeats, and reads its membership (`GET members/me`): the single role, its instructions and the local directory. An agent that is a member of several projects runs one worker per project, and `max_concurrency` applies to each worker.
+- The SDK runtime serves one worker backed by one project membership (D12). On startup it registers or verifies, begins heartbeats, and reads its membership (`GET members/me`): the single role, its instructions and the local directory. An agent that is a member of several projects uses one worker per project.
 
 ### 2.2 Protocol layer
 - Generated models for the envelope and events. Document model with front-matter parse/serialize that follows 04 §1.4 exactly.
@@ -39,7 +39,7 @@ Each transport adapter has an interface and an in-memory fake, so handler code a
 - Typed methods per endpoint (generated from `openapi.yaml`). Automatic `Idempotency-Key` on mutations (stable across the SDK's own retries). Retry with jittered backoff on 5xx/429/network errors only. Maps problem+json to typed exceptions (`StaleBase`, `NotPublished`, `Forbidden`, `ChecksumMismatch`, `LeaseConflict`…).
 
 ### 2.4 BusClient
-- Binds to the **pre-provisioned** durable consumers (05 §3) of the bound membership: its one role consumer and the agent's direct consumer in that project. Pull-fetch loop honouring `max_concurrency`. Ack/Nak/Term/InProgress helpers. Core NATS heartbeat publisher. Reconnect with resubscribe and no message loss (JetStream handles replay).
+- Binds to the **pre-provisioned** durable consumers (05 §3) of the bound membership: its one role consumer and the agent's direct consumer in that project. Fetch execution work when the worker is free. Ack/Nak/Term/InProgress helpers. Core NATS heartbeat publisher. Reconnect with resubscribe and no message loss (JetStream handles replay).
 - BusClient is internal to the runtime. Handler code, and in particular a model inside a harness, never sees subjects, acks or leases.
 
 ### 2.5 ArtifactClient
@@ -57,7 +57,7 @@ fetch → validate (incl. role assertion) → registry.attempt(start) → [handl
       → handler returns / calls task.complete(result_ref) → registry.complete → ack
       → exception → classify → registry.fail(retryable) → nak(backoff) | term
 ```
-- Concurrency: bounded asyncio tasks (Python) / goroutines (Go) / virtual threads (Java), at most `max_concurrency`.
+- Execution: at most one running task per worker. In the planned session model, parked sessions do not use that slot; mailbox and lease housekeeping are not task execution.
 - Retry classes: transient infra errors (retry the SDK call), handler exceptions (retryable per user policy, default retryable up to `max_attempts`), `PermanentError` (not retryable), `Cancelled`.
 - Graceful shutdown: stop fetching, let in-flight tasks finish (with a timeout), then nak the remainder.
 - Dedup LRU on `message_id`, with `LeaseConflict` → ack-and-drop.
@@ -105,7 +105,7 @@ Design §9.1, decision D13. A harness owns its own model loop, so it cannot be r
 
 | Component | Responsibility |
 |---|---|
-| `agentbus-runner` | An SDK worker (`Agent` + runtime + BusClient) whose single task handler is a harness adapter. One runner = one membership = one local directory = one harness configuration. Holds the registry and NATS credentials. |
+| `agentbus-runner` | The SDK process serving one worker. Its single task handler is a harness adapter. The runner uses that worker's membership, local directory and harness configuration, and holds the registry and NATS credentials. |
 | `agentbus-mcp` | Task-scoped tool facade over RegistryClient and ArtifactClient, served by the runner on a local endpoint. No BusClient access: no subjects, acks, leases or task polling. |
 | Harness adapter | Per-harness glue: how to launch headless, how to pass the MCP endpoint, where static instructions live, how to read the outcome. Small by design. |
 | `agentbus init --harness <x> --project <p>` | Renders the role environment into the local directory (§3.3). |
@@ -165,7 +165,7 @@ There is deliberately no `next_task`, `complete_task` or `ack`. Registry validat
 - **Idempotent publish per task and output.** The key is `{request_id}:{output_key}`. Model output differs between runs, so a blind retry would hit the registry's request-hash conflict (03 §10). The facade therefore checks what the task has already published before reserving: the task's result reference in the registry, plus a per-task journal at `.agentbus/{task_id}/published.json`. It returns the existing reference instead of publishing again. First publish wins; revising an output inside the same task is not supported in the MVP.
 - **Liveness is the process, bounded by a deadline.** `InProgress` and `…/progress` are sent only while the harness process is alive. At `task_timeout_s` (or the task deadline) the runner kills the process group and fails the attempt as retryable.
 - **Cancellation.** `task.cancel` terminates the harness process group; the attempt ends `cancelled`.
-- **Concurrency.** A runner defaults to `max_concurrency=1`, because concurrent harness processes would share one working directory.
+- **Concurrency.** A runner serves one worker and never executes two task sessions at once, including a recheck wake-up while another task is running.
 
 ### 3.6 Safety
 
@@ -178,7 +178,7 @@ Documents are untrusted, and here they are read by a model that can run tools, s
 
 ### 3.7 Other modes
 
-- **Long-lived session through a harness SDK** (each task sent as a new turn): same runner shape, useful when a warm context matters. Not in the MVP.
+- **Task continuation (D14, planned).** Add task-scoped recheck tools and a read-only role status tool. A recheck parks the task's session and a reply queues another turn for the same task. A replacement runner can load the authorized Markdown communication history. The harness owns any native session continuation; the SDK does not manage agent memory. Never use one conversation for multiple tasks.
 - **Model-driven polling** (a `next_task` tool in an interactive session): acceptable for a demonstration with a human present, not for unattended work. The model decides when to stop, and the remedies are harness-specific.
 
 ## 4. Packaging and tooling

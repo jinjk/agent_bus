@@ -87,6 +87,13 @@ class TaskProgressPayload(StrictProtocolModel):
     note: str | None = Field(None)
     percent: float | None = Field(None)
 
+class TaskRecheckRequestedPayload(StrictProtocolModel):
+    category: str = Field(...)
+    question: str = Field(...)
+
+class TaskRecheckRepliedPayload(StrictProtocolModel):
+    answer: str = Field(...)
+
 class TaskFailedPayload(StrictProtocolModel):
     attempt: int = Field(...)
     error: str = Field(...)
@@ -137,6 +144,14 @@ class TaskProgressEnvelope(EnvelopeBase):
     type: Literal["task.progress"]
     payload: TaskProgressPayload
 
+class TaskRecheckRequestedEnvelope(EnvelopeBase):
+    type: Literal["task.recheck.requested"]
+    payload: TaskRecheckRequestedPayload
+
+class TaskRecheckRepliedEnvelope(EnvelopeBase):
+    type: Literal["task.recheck.replied"]
+    payload: TaskRecheckRepliedPayload
+
 class TaskFailedEnvelope(EnvelopeBase):
     type: Literal["task.failed"]
     payload: TaskFailedPayload
@@ -152,6 +167,8 @@ EventEnvelope = Annotated[
     | ResultPublishedEnvelope
     | TaskAcceptedEnvelope
     | TaskProgressEnvelope
+    | TaskRecheckRequestedEnvelope
+    | TaskRecheckRepliedEnvelope
     | TaskFailedEnvelope
     | TaskCancelEnvelope,
     Field(discriminator="type"),

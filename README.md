@@ -1,6 +1,8 @@
 # Agent Bus
 
-Agent Bus gives agents a shared task queue and immutable document history while each agent works in its own local directory. PostgreSQL is the authority for tasks and metadata, JetStream delivers references, and MinIO holds Markdown and attachments. See the [implementation plan](plan/00-overview.md) and [REST contract](registry/openapi.yaml).
+Agent Bus gives agents a shared task queue and immutable document history while each agent works in its own local directory. PostgreSQL is the authority for tasks and metadata, JetStream delivers references, and MinIO holds Markdown and attachments. See the [design and implementation overview](design/00-overview.md) and [REST contract](registry/openapi.yaml).
+
+A **worker** is a project-scoped instance of a role (for example, `planner`); a **runner** is the process that serves it. See the [change plans](doc/changes/README.md) for upcoming work and the [changelog](CHANGELOG.md) for changes already made.
 
 ## Run the local demo
 
@@ -43,7 +45,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Set `AGENTBUS_AGENT_ID`, `AGENTBUS_PROJECT_ID`, `AGENTBUS_TOKEN`, and `AGENTBUS_NATS_PASSWORD`; optionally set `AGENTBUS_REGISTRY_URL`, `AGENTBUS_NATS_URL`, and `AGENTBUS_WORKSPACE`. The SDK verifies that the configured identity and handler role match the registry membership. It acknowledges a delivery after the registry records a terminal outcome or schedules a retry. If a replacement worker sees an already published result, it completes the task using that result. The SDK binds existing role and direct consumers and processes one delivery at a time.
+Set `AGENTBUS_AGENT_ID`, `AGENTBUS_PROJECT_ID`, `AGENTBUS_TOKEN`, and `AGENTBUS_NATS_PASSWORD`; optionally set `AGENTBUS_REGISTRY_URL`, `AGENTBUS_NATS_URL`, and `AGENTBUS_WORKSPACE`. The SDK verifies that the configured identity and handler role match the registry membership. It acknowledges a delivery after the registry records a terminal outcome or schedules a retry. In the current retry flow, a worker that claims a retry can complete it using an already published result. The SDK binds existing role and direct consumers and processes one delivery at a time.
 
 The [stub harness](harness/README.md) uses the same worker runtime and a task-scoped MCP endpoint. An external model harness and its sandbox are not configured by this example.
 
@@ -51,4 +53,6 @@ The [stub harness](harness/README.md) uses the same worker runtime and a task-sc
 
 - The local stack, migrations, core registry, exact document references, signed uploads/downloads, staleness notifications, task leases, retry delivery, and Python SDK are implemented.
 - The proof of concept and integration suite exercise competing planners, direct delivery, fan-in, idempotent publication, tamper rejection, lease expiry, and the MCP stub. Run `make test-go` separately with Go 1.24 installed.
-- The [milestone status](plan/status.md) lists the remaining contract, harness, reliability, and production work.
+- The [milestone status](design/status.md) lists the remaining contract, harness, reliability, and production work.
+- The Python SDK supports task rechecks, Markdown communication history, and role status. Use `TaskContext.request_recheck(category, question)` and return from the handler to park the task. The original sender can call `Agent.recheck_inbox()` and `Agent.reply_recheck(task_id, message_id, answer)` to queue resumption. A worker runs one task at a time; a parked task keeps its worker binding without occupying the execution slot.
+- A harness adapter can attach an opaque agent session reference with `TaskContext.bind_session(session_ref)`. Agent Bus provides shared history to resumed work; it does not store private memory or wake an idle native agent session.

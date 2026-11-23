@@ -105,9 +105,15 @@ func (s *Server) Router() http.Handler {
 	add("POST", "/projects/{pid}/tasks", "task.create", s.createTask)
 	add("GET", "/projects/{pid}/tasks/{tid}", "doc.read", s.task)
 	add("POST", "/projects/{pid}/tasks/{tid}/attempts", "task.execute", s.attempt)
-	for _, action := range []string{"progress", "complete", "fail"} {
+	for _, action := range []string{"progress", "complete", "fail", "recheck", "session"} {
 		add("POST", "/projects/{pid}/tasks/{tid}/attempts/{attempt}/"+action, "task.execute", s.attemptAction)
 	}
+	add("POST", "/projects/{pid}/runner", "task.execute", s.runner)
+	add("POST", "/projects/{pid}/runner/release", "task.execute", s.releaseRunner)
+	add("GET", "/projects/{pid}/roles/{role}/status", "doc.read", s.roleStatus)
+	add("GET", "/projects/{pid}/rechecks", "", s.recheckInbox)
+	add("POST", "/projects/{pid}/tasks/{tid}/rechecks/{mid}/reply", "", s.replyRecheck)
+	add("GET", "/projects/{pid}/tasks/{tid}/history", "doc.read", s.taskHistory)
 	add("POST", "/projects/{pid}/tasks/{tid}/cancel", "task.cancel", s.cancel)
 	add("POST", "/projects/{pid}/documents/reserve", "doc.publish", s.reserve)
 	add("POST", "/projects/{pid}/documents/{did}/revisions/{rev}/uploads", "doc.publish", s.uploads)
@@ -227,7 +233,11 @@ func (s *Server) wrap(permission string, h Handler) http.HandlerFunc {
 					return
 				}
 			}
-			hash = sha256.Sum256(append([]byte(httpReq.Method+" "+httpReq.URL.RequestURI()+"\n"), raw...))
+			prefix := httpReq.Method + " " + httpReq.URL.RequestURI() + "\n"
+			if generation := httpReq.Header.Get(runnerHeader); generation != "" {
+				prefix += generation + "\n"
+			}
+			hash = sha256.Sum256(append([]byte(prefix), raw...))
 			if _, e = tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1,0))`, q.Agent+":"+key); e != nil {
 				fail(w, e)
 				return

@@ -1,0 +1,19 @@
+# Changelog
+
+## Unreleased
+
+### Added
+
+- Bound claimed tasks to one worker and fenced active runs with runner leases. A recheck parks only the affected task; the original sender's reply queues it on the same worker without interrupting another task.
+- Added durable recheck inboxes, task-linked Markdown communication history with optional opaque session references, and read-only worker status by role. No agent memory or native transcripts are stored.
+- Added Python SDK and task-scoped MCP access to rechecks, communication history, and role status. Existing workers should be upgraded with the registry to recognize the new recheck event types.
+
+### Documentation
+
+- Defined **worker** as a stable project-scoped role instance and **runner** as the process serving it. Documented the planned one-running-task-per-worker rule, with one dedicated session per task and parked sessions freeing the worker to run another task.
+- Documented the planned recheck flow: pause only the affected task, address the original sender's session or durable inbox, and use the existing `task_id` and `in_reply_to` to correlate and resume the same session.
+- Described recovery by a replacement runner for the same worker, session cleanup when a task ends, and a read-only role status view that separates worker liveness, task lifecycle and reported activity.
+- Clarified that Agent Bus maintains all task communication exchanged through the bus as durable, task-linked Markdown history. Agent session references support routing and provenance only; private memory and native session restoration are outside the system's scope.
+- Updated the [design](agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned), [implementation plans](design/00-overview.md), [implementation status](design/status.md), and [harness documentation](harness/README.md) to separate planned behavior from the current retry flow and MCP stub.
+- Added [doc/changes](doc/changes/README.md) for upcoming changes, starting with the [worker sessions and rechecks plan](doc/changes/worker-sessions-and-rechecks.md).
+- Renamed the component documentation folder to [design/](design/00-overview.md) and updated internal links.

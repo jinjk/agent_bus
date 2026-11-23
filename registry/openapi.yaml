@@ -97,7 +97,7 @@ paths:
     parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}]
     get: {operationId: getTask, responses: {'200': {description: Task state and attempts}}}
   /v1/projects/{pid}/tasks/{tid}/attempts:
-    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}, {$ref: '#/components/parameters/Idempotency'}]
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}, {$ref: '#/components/parameters/Idempotency'}, {$ref: '#/components/parameters/RunnerGeneration'}]
     post:
       operationId: claimTask
       requestBody: {$ref: '#/components/requestBodies/Object'}
@@ -108,11 +108,48 @@ paths:
       - {$ref: '#/components/parameters/Task'}
       - {$ref: '#/components/parameters/Idempotency'}
       - {name: attempt, in: path, required: true, schema: {type: integer, minimum: 1}}
-      - {name: action, in: path, required: true, schema: {enum: [progress, complete, fail]}}
+      - {name: action, in: path, required: true, schema: {enum: [progress, complete, fail, recheck, session]}}
+      - {$ref: '#/components/parameters/RunnerGeneration'}
     post:
       operationId: transitionAttempt
       requestBody: {$ref: '#/components/requestBodies/Object'}
-      responses: {'200': {description: Task state after transition}, '409': {$ref: '#/components/responses/Problem'}}
+      responses: {'200': {description: Task state after transition}, '201': {description: Task parked for recheck}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/runner:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}, {$ref: '#/components/parameters/RunnerGeneration'}]
+    post:
+      operationId: leaseWorkerRunner
+      responses: {'201': {description: Runner generation allocated}, '200': {description: Runner lease renewed}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/runner/release:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}, {$ref: '#/components/parameters/RunnerGeneration'}]
+    post: {operationId: releaseWorkerRunner, responses: {'200': {description: Runner lease released}}}
+  /v1/projects/{pid}/roles/{role}/status:
+    parameters: [{$ref: '#/components/parameters/Project'}, {name: role, in: path, required: true, schema: {type: string}}]
+    get: {operationId: roleStatus, responses: {'200': {description: Worker liveness and task lifecycle and activity}}}
+  /v1/projects/{pid}/rechecks:
+    parameters: [{$ref: '#/components/parameters/Project'}, {name: session_ref, in: query, schema: {type: string}}, {name: parent_task_id, in: query, schema: {type: string}}]
+    get: {operationId: recheckInbox, responses: {'200': {description: Pending questions for the authenticated sender}}}
+  /v1/projects/{pid}/tasks/{tid}/rechecks/{mid}/reply:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+      - {$ref: '#/components/parameters/Task'}
+      - {$ref: '#/components/parameters/Idempotency'}
+      - {name: mid, in: path, required: true, schema: {type: string, format: uuid}}
+    post:
+      operationId: replyRecheck
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [answer], properties: {answer: {type: string, minLength: 1, maxLength: 8000}, input: {$ref: '#/components/schemas/Ref'}}}
+      responses: {'200': {description: Reply recorded and task queued}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/tasks/{tid}/history:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+      - {$ref: '#/components/parameters/Task'}
+      - {name: session_ref, in: query, schema: {type: string}}
+      - {name: after, in: query, schema: {type: string, format: uuid}}
+      - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100}}
+    get: {operationId: taskCommunicationHistory, responses: {'200': {description: Ordered Markdown messages accessible to the task participant}}}
   /v1/projects/{pid}/tasks/{tid}/cancel:
     parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}, {$ref: '#/components/parameters/Idempotency'}]
     post: {operationId: cancelTask, responses: {'200': {description: Task cancelled}}}
@@ -177,6 +214,7 @@ components:
   securitySchemes:
     Bearer: {type: http, scheme: bearer}
   parameters:
+    RunnerGeneration: {name: X-AgentBus-Runner, in: header, schema: {type: string, format: uuid}}
     Project: {name: pid, in: path, required: true, schema: {type: string}}
     Agent: {name: aid, in: path, required: true, schema: {type: string}}
     Task: {name: tid, in: path, required: true, schema: {type: string}}

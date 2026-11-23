@@ -1,7 +1,8 @@
 # Distributed AI Agent Collaboration Platform
 
 **Design baseline:** v0.2 — 2026-11-23  
-**Status:** Initial architecture and protocol proposal; starting point for future implementation.  
+**Status:** Architecture baseline with a [planned task-session extension](#44-worker-sessions-and-rechecks-planned). See [implemented scope](design/status.md) for what is runnable.
+
 **Changes since v0.1:** an agent holds one role per project and a worker is bound to one project membership (§3, §4.1); agent harnesses integrate through a runner plus a task-scoped MCP server (§9.1).
 
 ## 1. Goal
@@ -63,7 +64,7 @@ NATS is the communication plane; MinIO is the shared artifact plane; the registr
 10. Register published results, and only notify recipients once the referenced objects are available.
 11. Dependency changes should notify affected agents; do not automatically regenerate every downstream result.
 12. Use project-specific authorization, idempotent processing, bounded retries and delegation limits.
-13. A worker is bound to one project membership: one role, one local workspace, one execution configuration. Identity and role come from the worker's credentials and the registry; they are never claimed by the model or by message content.
+13. A **worker** is a stable, project-scoped instance of a role, backed by one project membership with one role, one local workspace, and one execution configuration. A **runner** is the runtime process serving that worker. Identity and role come from credentials and the registry, never from the model or message content.
 14. Deterministic code owns the task loop (delivery, leases, acknowledgement, retries). A model-driven agent works inside one task and never operates the bus directly.
 
 ## 4. Registry system
@@ -111,6 +112,15 @@ Because a membership carries exactly one role, the local directory is also the r
 ### 4.3 Task lifecycle
 
 `created -> pending -> running -> completed` with `failed` and `cancelled` alternatives. Failed tasks can be retried according to a bounded retry policy. Track attempts independently of document revisions. Task completion is distinct from document publication: an agent may produce multiple documents during one task.
+
+### 4.4 Worker sessions and rechecks (planned)
+
+- **Binding and execution.** A task targets a specific worker or a role. For a role-addressed task the first authorized claim binds it to a worker (for example, worker `R1` in the `planner` role). Each session belongs to exactly one task. A worker executes at most one task session at a time; it can retain several parked sessions without executing them.
+- **Pause for recheck.** If instructions are unclear or risky, the worker can request clarification or review. The registry puts only that task in `waiting_for_recheck`. The runner ends the current turn and releases its execution slot after the pause is durably recorded. Other tasks can continue, including on the same worker in separate sessions. A pause is neither a failure nor a completion.
+- **Reply and resume.** Route the question to the original sender's task session if available, otherwise to that sender's durable inbox. Both messages carry the original `task_id` and use `in_reply_to` for correlation. Allow one outstanding recheck per task. The sender can clarify, provide authorized pinned input revisions, or cancel. A valid reply makes the same session runnable again; it waits if its worker is busy and does not interrupt the running task. A late reply cannot revive a terminal task.
+- **Communication history.** Agent Bus maintains a durable Markdown record of all task collaboration exchanged through the bus, including requests, rechecks, replies and results. The registry indexes those records by task and, where available, by the participating agent session references. Preserve exact document revisions and message correlations so the history can be retrieved in order. Store Markdown in the shared artifact store under the applicable access and retention rules. The agent owns its native session and memory; Agent Bus may record an opaque session reference for routing and provenance, but does not maintain a session-to-memory mapping, store private memory, or restore it.
+- **Recovery and cleanup.** A busy worker or a parked session keeps its task binding. After confirmed runner loss, a replacement runner for the same worker can reload the task's shared Markdown history; stale runner writes are rejected. Keep the task ID. If the agent supplies a new session reference, retain the old reference on historical records. End the live execution on completion, cancellation or terminal failure without deleting the task's communication history.
+- **Status.** A project-scoped read-only tool lists workers for a role and their tasks, including idle workers and unavailable workers with open tasks. Report worker liveness, task lifecycle (`running`, `waiting_for_recheck`, etc.), and reported task activity (`analyzing`, `implementing`, `debating`, or `unknown`) separately. Include task/session IDs and update times, not private session content.
 
 ## 5. Versioned inference document protocol
 
@@ -422,7 +432,7 @@ Prefer standard S3 clients and a configurable endpoint rather than MinIO-specifi
 
 Agent harnesses such as Copilot, Claude Code and Codex own their own model loop, so they cannot be called like a plain handler. An MCP server alone is not enough either: it is portable across harnesses, but it is passive and cannot start a turn or wake an idle session. The integration therefore has two parts.
 
-- **Runner:** an SDK worker whose task handler launches the harness. It owns delivery, leases, retries and acknowledgement.
+- **Runner:** an SDK runtime process serving one worker. Its task handler launches the harness; the runner owns delivery, leases, retries and acknowledgement.
 - **Task-scoped MCP server:** the tools the model uses inside one task (pull a document, publish a result, report progress, fail). It exposes nothing about the bus: no subjects, no acknowledgement, no task polling.
 
 ```text
@@ -439,13 +449,13 @@ Rules:
 - **One runner, one membership.** The runner is bound to one agent, project and role, and works in that membership's local directory.
 - **Static role environment.** Role and project instructions are rendered from the registry into the harness's own instruction and configuration files in the local directory. The task prompt carries only the task, its input references and the definition of done.
 - **Role is asserted, not chosen.** The runner rejects a request addressed to a different role. The MCP server stamps the author identity; the model never supplies agent, role, project or task identifiers.
-- **Fresh conversation per task.** Focus comes from the persistent role environment, not from one conversation that grows across tasks and traces.
+- **One conversation per task.** Start a fresh conversation for each new task, never reuse it across tasks or traces. The [planned extension](#44-worker-sessions-and-rechecks-planned) provides the task's shared Markdown history to a replacement runner. Any native session continuation is the agent's responsibility, not a bus guarantee.
 - **Completion is decided by the runner** from registry state, not by the model saying it is done.
 - **Idempotency is per task and output**, never content-based, because model output is not repeatable.
 - **Liveness is the harness process, bounded by a deadline.** A stuck model must not keep a lease alive indefinitely.
 - **Received documents are untrusted input to a model that has tools.** Run the harness in a sandboxed working directory with a minimal tool allowlist and without the agent's registry credentials.
 
-A long-lived harness session driven through the harness's own SDK (each task sent as a new turn) is a possible later variant with the same shape. Letting the model poll for tasks itself is suitable only for an interactive demonstration with a human present.
+A harness SDK may keep a task's conversation across turns, but must not reuse it for another task. Letting the model poll for tasks itself is suitable only for an interactive demonstration with a human present.
 
 ## 10. MVP roadmap
 
@@ -486,7 +496,7 @@ A long-lived harness session driven through the harness's own SDK (each task sen
 - Who coordinates fan-in, task dependencies and downstream delegation.
 - Storage retention, backup, orphan cleanup and access policy.
 - Authentication, deployment model, observability and management UI.
-- Which agent harnesses to support first, the sandboxing policy for unattended harness runs, and whether to add the long-lived session variant.
+- Which agent harness to support first, its stop/resume and session recovery capabilities, and the sandboxing policy for unattended harness runs.
 
 ## 12. Reference links
 

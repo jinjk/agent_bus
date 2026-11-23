@@ -157,7 +157,7 @@ func (s *Server) sweepProject(ctx context.Context, p string) {
 			return
 		}
 	}
-	overdue, e := store.Many(ctx, tx, `SELECT to_jsonb(t) FROM tasks t WHERE project_id=$1 AND status IN ('created','pending') AND deadline<=now()`, p)
+	overdue, e := store.Many(ctx, tx, `SELECT to_jsonb(t) FROM tasks t WHERE project_id=$1 AND ((status IN ('created','pending') AND deadline<=now()) OR (status='waiting_for_recheck' AND recheck_deadline<=now()))`, p)
 	if e != nil {
 		return
 	}

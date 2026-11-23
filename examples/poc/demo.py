@@ -67,10 +67,7 @@ async def run_demo() -> dict:
         requirement_id = None
 
         async def stale(event: InferenceDependencyChangedEnvelope):
-            if (
-                not stale_event.done()
-                and event.payload.caused_by.id == requirement_id
-            ):
+            if not stale_event.done() and event.payload.caused_by.id == requirement_id:
                 stale_event.set_result(event.payload)
 
         for worker in (planner, other_planner):
@@ -100,7 +97,7 @@ async def run_demo() -> dict:
             )
             assert (
                 json.loads(breakdown.read_text(encoding="utf-8"))["requirement"]
-                == plan.metadata["history"][0]
+                == plan.metadata["history"][0].model_dump()
             )
             await task.publish_result(
                 subject="Plan review",
@@ -152,7 +149,9 @@ async def run_demo() -> dict:
                 )
                 == updated
             )
-            assert (await asyncio.wait_for(stale_event, 15))["caused_by"] == updated
+            assert (
+                await asyncio.wait_for(stale_event, 15)
+            ).caused_by.model_dump() == updated
             for identity, result in (
                 (plan_task["attempts"][0]["agent_id"], plan_task["result"]),
                 ("reviewer-1", review_task["result"]),

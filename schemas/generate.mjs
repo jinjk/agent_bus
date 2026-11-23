@@ -13,6 +13,8 @@ const payloads={
  'result.published':{document:ref,recipients:doc.properties.to},
  'task.accepted':{attempt:{type:'integer',minimum:1},agent_id:token},
  'task.progress':{attempt:{type:'integer',minimum:1},note:{type:'string'},percent:{type:'number',minimum:0,maximum:100}},
+ 'task.recheck.requested':{category:{enum:['unclear','risk']},question:{type:'string',minLength:1,maxLength:8000}},
+ 'task.recheck.replied':{answer:{type:'string',minLength:1,maxLength:8000}},
  'task.failed':{attempt:{type:'integer',minimum:0},error:{type:'string'},retryable:{type:'boolean'},final:{type:'boolean'}},
  'task.cancel':{reason:{type:'string'}}
 };
