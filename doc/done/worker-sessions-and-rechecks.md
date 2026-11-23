@@ -1,6 +1,6 @@
 # Worker sessions, task rechecks, and communication history
 
-**Status:** Registry, Python SDK, and stub harness implemented. Automatic wake-up of an idle native agent session is not implemented; an active session can check its targeted inbox, and the original sender can answer from its durable inbox.
+**Status:** Core change complete in the registry, Python SDK, and stub harness. Automatic wake-up of an idle native agent session remains a follow-up; an active session can check its targeted inbox, and the original sender can answer from its durable inbox.
 
 See the [worker session design](../../agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned) and the [component design documents](../../design/00-overview.md).
 

@@ -15,5 +15,5 @@
 - Described recovery by a replacement runner for the same worker, session cleanup when a task ends, and a read-only role status view that separates worker liveness, task lifecycle and reported activity.
 - Clarified that Agent Bus maintains all task communication exchanged through the bus as durable, task-linked Markdown history. Agent session references support routing and provenance only; private memory and native session restoration are outside the system's scope.
 - Updated the [design](agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned), [implementation plans](design/00-overview.md), [implementation status](design/status.md), and [harness documentation](harness/README.md) to separate planned behavior from the current retry flow and MCP stub.
-- Added [doc/changes](doc/changes/README.md) for upcoming changes, starting with the [worker sessions and rechecks plan](doc/changes/worker-sessions-and-rechecks.md).
+- Added [doc/changes](doc/changes/README.md) for upcoming changes and [doc/done](doc/done/) for completed changes, including the [worker sessions and rechecks core implementation](doc/done/worker-sessions-and-rechecks.md).
 - Renamed the component documentation folder to [design/](design/00-overview.md) and updated internal links.
