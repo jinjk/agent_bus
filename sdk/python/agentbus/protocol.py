@@ -15,6 +15,8 @@ from referencing import Registry, Resource
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from yaml.tokens import AliasToken, AnchorToken, TagToken
 
+from .models_generated import EVENT_ADAPTER, DocumentMetadata, EventEnvelope
+
 MAX_ENTRY = 1 << 20
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
@@ -103,7 +105,7 @@ def check_node(node: Any, depth: int = 0) -> None:
             raise ProtocolError("UnsafeYAML", "unsupported scalar")
 
 
-def parse_document(data: bytes) -> tuple[dict[str, Any], bytes]:
+def parse_document(data: bytes) -> tuple[DocumentMetadata, bytes]:
     if len(data) > MAX_ENTRY or not data.startswith(b"---\n"):
         raise ProtocolError("InvalidDocument", "entry size or opening delimiter")
     end = data.find(b"\n---\n", 4)
@@ -137,14 +139,21 @@ def parse_document(data: bytes) -> tuple[dict[str, Any], bytes]:
     for ref in metadata["history"]:
         if (ref["id"], ref["revision"]) == (metadata["id"], metadata["revision"]):
             raise ProtocolError("InvalidDocument", "self reference")
-    return metadata, data[end + 5 :]
+    return DocumentMetadata.model_validate(metadata), data[end + 5 :]
 
 
-def render_document(metadata: dict[str, Any], body: str | bytes) -> bytes:
+def render_document(
+    metadata: dict[str, Any] | DocumentMetadata, body: str | bytes
+) -> bytes:
+    values = (
+        metadata.model_dump(by_alias=True, exclude_none=True)
+        if isinstance(metadata, DocumentMetadata)
+        else metadata
+    )
     # JSON values are valid YAML 1.2 and avoid accidental scalar conversions.
     header = "\n".join(
-        f"{k}: {json.dumps(v, ensure_ascii=False, allow_nan=False)}"
-        for k, v in metadata.items()
+        f"{k}: {json.dumps(v, ensure_ascii=False, allow_nan=False, default=_model_json)}"
+        for k, v in values.items()
     )
     data = (
         b"---\n"
@@ -156,13 +165,19 @@ def render_document(metadata: dict[str, Any], body: str | bytes) -> bytes:
     return data
 
 
-def validate_envelope(data: bytes) -> dict[str, Any]:
+def _model_json(value: Any) -> Any:
+    if hasattr(value, "model_dump"):
+        return value.model_dump(by_alias=True, exclude_none=True)
+    raise TypeError(f"{type(value).__name__} is not JSON serializable")
+
+
+def validate_envelope(data: bytes) -> EventEnvelope:
     if len(data) > 65536:
         raise ProtocolError("InvalidEnvelope", "message exceeds 64 KiB")
     try:
         value = json.loads(data)
         validators["envelope.v1.json"].validate(value)
-        return value
+        return EVENT_ADAPTER.validate_python(value)
     except Exception as exc:
         raise ProtocolError("InvalidEnvelope", "invalid envelope") from exc
 

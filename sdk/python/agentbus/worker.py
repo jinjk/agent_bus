@@ -170,16 +170,16 @@ class Worker:
             await message.term()
             return
         agent = self.agent
-        target = event["to"]
+        target = event.to
         if (
-            event["project_id"] != agent.config.project_id
+            event.project_id != agent.config.project_id
             or target.get("role", role) != role
             or target.get("agent_id", agent.config.agent_id) != agent.config.agent_id
         ):
             await message.term()
             return
-        if event["type"] != "inference.request":
-            callback = agent.events.get(event["type"])
+        if event.type != "inference.request":
+            callback = agent.events.get(event.type)
             if callback is not None:
                 await callback(event)
             await message.ack()
@@ -187,10 +187,10 @@ class Worker:
         if agent.handler is None:
             await message.nak(delay=5)
             return
-        path = agent.prefix + "/tasks/" + event["task_id"]
+        path = agent.prefix + "/tasks/" + event.task_id
         try:
             attempt = await agent.request(
-                "POST", path + "/attempts", {"message_id": event["message_id"]}
+                "POST", path + "/attempts", {"message_id": event.message_id}
             )
         except RegistryError as exc:
             if exc.status == 409:

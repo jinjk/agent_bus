@@ -5,12 +5,14 @@ import hashlib
 import mimetypes
 import os
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
 
+from .models_generated import DocumentMetadata, EventEnvelope
 from .protocol import (
     MAX_ENTRY,
     contained,
@@ -55,7 +57,7 @@ class Config:
 
 @dataclass
 class Document:
-    metadata: dict[str, Any]
+    metadata: DocumentMetadata
     body: str
     attachments: list[dict[str, Any]]
     agent: Agent
@@ -94,7 +96,7 @@ class Agent:
         self.artifacts = httpx.AsyncClient(timeout=65, trust_env=False)
         self.handler = None
         self.handler_role = None
-        self.events = {}
+        self.events: dict[str, Callable[[EventEnvelope], Awaitable[None]]] = {}
 
     async def __aenter__(self) -> Agent:
         return self

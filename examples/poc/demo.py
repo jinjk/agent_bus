@@ -5,7 +5,12 @@ import json
 from contextlib import AsyncExitStack
 from pathlib import Path
 
-from agentbus import Agent, Config, TaskContext
+from agentbus import (
+    Agent,
+    Config,
+    InferenceDependencyChangedEnvelope,
+    TaskContext,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -61,12 +66,12 @@ async def run_demo() -> dict:
         stale_event = asyncio.get_running_loop().create_future()
         requirement_id = None
 
-        async def stale(event):
+        async def stale(event: InferenceDependencyChangedEnvelope):
             if (
                 not stale_event.done()
-                and event["payload"]["caused_by"]["id"] == requirement_id
+                and event.payload.caused_by.id == requirement_id
             ):
-                stale_event.set_result(event["payload"])
+                stale_event.set_result(event.payload)
 
         for worker in (planner, other_planner):
             worker.on("inference.dependency.changed")(stale)
