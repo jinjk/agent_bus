@@ -1,0 +1,33 @@
+name: Test
+on: [push, pull_request]
+jobs:
+  contracts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: registry/go.mod
+          cache-dependency-path: registry/go.sum
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -e './sdk/python[test]' 'openapi-spec-validator>=0.7,<1'
+      - run: make test
+      - run: openapi-spec-validator registry/openapi.yaml
+  integration:
+    needs: contracts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install -e './sdk/python[test]' -e ./harness
+      - run: make up seed
+      - run: make test-integration
+      - run: make test-outage
+      - if: failure()
+        run: docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs --no-color
+      - if: always()
+        run: make down

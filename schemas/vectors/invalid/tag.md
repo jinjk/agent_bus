@@ -1,0 +1,4 @@
+---
+value: !!python/object {}
+---
+body

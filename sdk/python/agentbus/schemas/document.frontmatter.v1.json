@@ -1,0 +1,154 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "$id": "https://agentbus.local/schemas/document.frontmatter.v1.json",
+  "required": [
+    "schema_version",
+    "id",
+    "revision",
+    "trace_id",
+    "project_id",
+    "from",
+    "to",
+    "subject",
+    "history",
+    "child_files"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[A-Z]{1,3}[0-9]+$"
+    },
+    "revision": {
+      "type": "string",
+      "pattern": "^R[1-9][0-9]*$"
+    },
+    "trace_id": {
+      "type": "string",
+      "pattern": "^T[1-9][0-9]*$"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,62}$"
+    },
+    "task_id": {
+      "type": "string",
+      "pattern": "^TASK-[0-9]+$"
+    },
+    "from": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+    },
+    "to": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^(?:agent:)?[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+      }
+    },
+    "subject": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "history": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "required": [
+          "id",
+          "revision"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Z]{1,3}[0-9]+$"
+          },
+          "revision": {
+            "type": "string",
+            "pattern": "^R[1-9][0-9]*$"
+          }
+        }
+      }
+    },
+    "previous_revision": {
+      "type": "string",
+      "pattern": "^R[1-9][0-9]*$"
+    },
+    "child_files": {
+      "type": "array",
+      "maxItems": 100,
+      "uniqueItems": true,
+      "items": {
+        "oneOf": [
+          {
+            "type": "string",
+            "pattern": "^files/[^\\\\/]+(?:/[^\\\\/]+)*$",
+            "not": {
+              "pattern": "/\\.{1,2}(?:/|$)"
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "path"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "path": {
+                "type": "string",
+                "pattern": "^files/[^\\\\/]+(?:/[^\\\\/]+)*$",
+                "not": {
+                  "pattern": "/\\.{1,2}(?:/|$)"
+                }
+              },
+              "content_type": {
+                "type": "string",
+                "maxLength": 128
+              },
+              "size": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "sha256": {
+                "type": "string",
+                "pattern": "^[a-f0-9]{64}$"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "revision": {
+            "not": {
+              "const": "R1"
+            }
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "previous_revision"
+        ]
+      }
+    }
+  ]
+}

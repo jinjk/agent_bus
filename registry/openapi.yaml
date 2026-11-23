@@ -1,0 +1,218 @@
+openapi: 3.1.0
+info:
+  title: Agent Bus Registry
+  version: 1.0.0
+security: [{Bearer: []}]
+paths:
+  /healthz:
+    get: {operationId: health, security: [], responses: {'200': {description: Process alive}}}
+  /readyz:
+    get: {operationId: readiness, security: [], responses: {'200': {description: Ready}, '503': {description: Dependency unavailable}}}
+  /metrics:
+    get: {operationId: metrics, security: [], responses: {'200': {description: Prometheus exposition}}}
+  /v1/projects:
+    post:
+      operationId: createProject
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'201': {description: Project created}, default: {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}:
+    parameters: [{$ref: '#/components/parameters/Project'}]
+    get: {operationId: getProject, responses: {'200': {description: Project metadata}}}
+    patch:
+      operationId: updateProject
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'200': {description: Updated project}}
+  /v1/projects/{pid}/directory:
+    parameters: [{$ref: '#/components/parameters/Project'}]
+    get: {operationId: getDirectory, responses: {'200': {description: Shared storage prefix and local mapping}}}
+  /v1/agents:
+    post:
+      operationId: createAgent
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'201': {description: Agent created}}
+  /v1/agents/{aid}:
+    parameters: [{$ref: '#/components/parameters/Agent'}]
+    get: {operationId: getAgent, responses: {'200': {description: Agent metadata}}}
+  /v1/agents/{aid}/heartbeat:
+    parameters: [{$ref: '#/components/parameters/Agent'}, {$ref: '#/components/parameters/Idempotency'}]
+    post: {operationId: heartbeat, responses: {'200': {description: Heartbeat recorded}}}
+  /v1/roles/{role}:
+    parameters: [{name: role, in: path, required: true, schema: {type: string}}]
+    get: {operationId: getRole, responses: {'200': {description: Role definition}}}
+    put:
+      operationId: putRole
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'200': {description: Role saved}}
+  /v1/projects/{pid}/members:
+    parameters: [{$ref: '#/components/parameters/Project'}]
+    get: {operationId: listMembers, responses: {'200': {description: Project membership list}}}
+  /v1/projects/{pid}/members/me:
+    parameters: [{$ref: '#/components/parameters/Project'}]
+    get: {operationId: getMembership, responses: {'200': {description: Caller membership and effective permissions}}}
+  /v1/projects/{pid}/members/{aid}:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Agent'}]
+    put:
+      operationId: putMembership
+      parameters: [{$ref: '#/components/parameters/Idempotency'}]
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'200': {description: Membership saved}}
+  /v1/projects/{pid}/requirements:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: reserveRequirement
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [subject], properties: {subject: {type: string, minLength: 1, maxLength: 200}}}
+      responses: {'201': {description: Trace and root document reserved}, default: {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/tasks:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: createTask
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [trace_id, subject, inputs]
+              anyOf: [{required: [assigned_role]}, {required: [assigned_agent]}]
+              properties:
+                trace_id: {type: string, pattern: '^T[1-9][0-9]*$'}
+                subject: {type: string, minLength: 1, maxLength: 200}
+                description: {type: string}
+                parent_task_id: {type: string}
+                assigned_role: {type: string}
+                assigned_agent: {type: string}
+                inputs: {type: array, minItems: 1, maxItems: 100, items: {$ref: '#/components/schemas/Ref'}}
+                deadline: {type: string, format: date-time}
+                max_attempts: {type: integer, minimum: 1, maximum: 5}
+      responses: {'201': {description: Task created}, default: {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/tasks/{tid}:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}]
+    get: {operationId: getTask, responses: {'200': {description: Task state and attempts}}}
+  /v1/projects/{pid}/tasks/{tid}/attempts:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: claimTask
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'201': {description: Lease acquired}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/tasks/{tid}/attempts/{attempt}/{action}:
+    parameters:
+      - {$ref: '#/components/parameters/Project'}
+      - {$ref: '#/components/parameters/Task'}
+      - {$ref: '#/components/parameters/Idempotency'}
+      - {name: attempt, in: path, required: true, schema: {type: integer, minimum: 1}}
+      - {name: action, in: path, required: true, schema: {enum: [progress, complete, fail]}}
+    post:
+      operationId: transitionAttempt
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'200': {description: Task state after transition}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/tasks/{tid}/cancel:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}, {$ref: '#/components/parameters/Idempotency'}]
+    post: {operationId: cancelTask, responses: {'200': {description: Task cancelled}}}
+  /v1/projects/{pid}/documents/reserve:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: reserveDocument
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'201': {description: Revision reserved}, '409': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/documents/{did}/current:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Document'}]
+    get: {operationId: currentRevision, responses: {'200': {description: Exact current revision reference}}}
+  /v1/projects/{pid}/documents/{did}/revisions:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Document'}]
+    get: {operationId: listRevisions, responses: {'200': {description: Published revision history}}}
+  /v1/projects/{pid}/documents/{did}/revisions/{rev}:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Document'}, {$ref: '#/components/parameters/Revision'}]
+    get: {operationId: getRevision, responses: {'200': {description: Published metadata and signed downloads}, '404': {$ref: '#/components/responses/Problem'}}}
+  /v1/projects/{pid}/documents/{did}/revisions/{rev}/uploads:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Document'}, {$ref: '#/components/parameters/Revision'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: authorizeUploads
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [objects], properties: {objects: {$ref: '#/components/schemas/ObjectList'}}}
+      responses: {'200': {description: Checksum-bound signed uploads}, default: {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/documents/{did}/revisions/{rev}/publish:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Document'}, {$ref: '#/components/parameters/Revision'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: publishRevision
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [objects, frontmatter]
+              properties:
+                objects: {$ref: '#/components/schemas/ObjectList'}
+                frontmatter: {$ref: '../schemas/document.frontmatter.v1.json'}
+      responses: {'201': {description: Revision published}, '422': {$ref: '#/components/responses/Problem'}}
+  /v1/projects/{pid}/documents/{did}/revisions/{rev}/lineage:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Document'}, {$ref: '#/components/parameters/Revision'}]
+    get:
+      operationId: lineage
+      parameters:
+        - {name: direction, in: query, schema: {enum: [up, down], default: up}}
+        - {name: depth, in: query, schema: {type: integer, minimum: 1, maximum: 20, default: 10}}
+      responses: {'200': {description: Ancestors or descendants}}
+  /v1/projects/{pid}/staleness:
+    parameters: [{$ref: '#/components/parameters/Project'}]
+    get: {operationId: listStaleness, responses: {'200': {description: Staleness records}}}
+  /v1/projects/{pid}/staleness/dismiss:
+    parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}]
+    post:
+      operationId: dismissStaleness
+      requestBody: {$ref: '#/components/requestBodies/Object'}
+      responses: {'200': {description: Staleness dismissed}}
+components:
+  securitySchemes:
+    Bearer: {type: http, scheme: bearer}
+  parameters:
+    Project: {name: pid, in: path, required: true, schema: {type: string}}
+    Agent: {name: aid, in: path, required: true, schema: {type: string}}
+    Task: {name: tid, in: path, required: true, schema: {type: string}}
+    Document: {name: did, in: path, required: true, schema: {type: string}}
+    Revision: {name: rev, in: path, required: true, schema: {type: string}}
+    Idempotency: {name: Idempotency-Key, in: header, required: true, schema: {type: string, minLength: 1, maxLength: 200}}
+  responses:
+    Problem:
+      description: Registry error
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, status, code, detail]
+            properties: {type: {type: string}, status: {type: integer}, code: {type: string}, detail: {type: string}}
+  requestBodies:
+    Object:
+      required: true
+      content:
+        application/json: {schema: {type: object}}
+  schemas:
+    Ref:
+      type: object
+      required: [id, revision]
+      properties:
+        id: {type: string, pattern: '^[A-Z]{1,3}[0-9]+$'}
+        revision: {type: string, pattern: '^R[1-9][0-9]*$'}
+    ObjectList:
+      type: array
+      minItems: 1
+      maxItems: 101
+      items:
+        type: object
+        required: [path, size, sha256, content_type]
+        properties:
+          path: {type: string}
+          size: {type: integer, minimum: 0, maximum: 67108864}
+          sha256: {type: string, pattern: '^[a-f0-9]{64}$'}
+          content_type: {type: string, minLength: 1, maxLength: 128}

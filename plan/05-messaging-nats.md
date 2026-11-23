@@ -1,0 +1,88 @@
+# 05 — NATS Messaging
+
+Communication plane (design §6). Carries references and small payloads only. The registry outbox is the sole publisher of durable events, and agents publish only heartbeats and direct requests (see §5).
+
+## 1. Subjects
+
+```text
+project.{project_id}.role.{role}.request        # work queue: tasks to a role
+project.{project_id}.agent.{agent_id}.message   # direct: completions, failures, cancels, stale notices
+project.{project_id}.event.{event_type}         # broadcast: result.published, task.*, dependency.changed
+registry.agent.register | heartbeat | unregister   # Core NATS (ephemeral)
+```
+
+`{event_type}` keeps dots (e.g. `result.published`), so subscribers can use `project.P.event.>`. All variable tokens are validated against the ID patterns in 04 §3 before they are interpolated into a subject, in both the registry and the SDKs.
+
+## 2. Streams
+
+Defined in `deploy/nats/streams.json`, applied idempotently.
+
+| Stream | Subjects | Retention | Storage | Limits | Notes |
+|---|---|---|---|---|---|
+| `TASKS` | `project.*.role.*.request` | WorkQueue | file | max_age 7d, max_msgs per subject 10k | One consumer per (project, role); consumers must have non-overlapping filters, which the WorkQueue policy requires |
+| `DIRECT` | `project.*.agent.*.message` | Limits | file | max_age 7d | A durable consumer per agent; an offline agent drains the backlog on return |
+| `EVENTS` | `project.*.event.>` | Limits | file | max_age 30d | Broadcast. Each interested role/agent has its own durable consumer (a filtered subset) |
+
+- `duplicate_window`: 10 min on all streams. The publisher sets `Nats-Msg-Id = outbox.event_id`.
+- Replicas: `${STREAM_REPLICAS}` (1 dev / 3 prod).
+- `discard: new` with `max_bytes` on `TASKS`, so a flood is rejected loudly (the outbox then retries) instead of silently dropping work.
+- Stream, consumer and subject naming has a version suffix policy: a breaking envelope change (new major) uses a `.v2` subject prefix and new streams, with a documented migration.
+
+## 3. Consumers
+
+| Consumer | Type | Config |
+|---|---|---|
+| `role-{project}-{role}` on `TASKS` | **Durable pull**, shared by all agents of the role (competing workers) | `filter_subject=project.{p}.role.{r}.request`, `ack_policy=explicit`, `ack_wait=60s` (extended with `InProgress` while working), `max_deliver=5`, `max_ack_pending = Σ max_concurrency of online members` (cap), `backoff=[5s,30s,2m,5m]`, `deliver_policy=all` |
+| `agent-{project}-{agent}` on `DIRECT` | Durable pull, one per agent per project | `filter_subject=project.{p}.agent.{a}.message`, same ack settings |
+| `evt-{project}-{agent}-{type}` on `EVENTS` | Durable pull, created by SDK subscription request | `filter_subject` for the types the agent asked for; allowed only for the member's project |
+
+Provisioning: the registry creates and deletes consumers when membership changes (03 §2). `busctl bootstrap --project` can also reconcile them. Agents never create or delete consumers, since their ACLs don't allow it (08). The SDK binds to existing durables only.
+
+Rules:
+- An agent has exactly one role per project (D12). A worker therefore binds exactly one role consumer and one direct consumer per project, and a message on the agent's direct subject never needs a role to be routed.
+- Multiple roles receiving a broadcast: use `EVENTS` with one consumer per role (or per agent). Never share a consumer across roles.
+- A direct-addressed task (`assigned_agent`) is published to the agent's `DIRECT` subject (type `inference.request`), not the role queue. If that agent is not a member, the registry rejects the task at creation.
+- Agent-name or role changes: consumers are replaced, not renamed. The old consumer is deleted after its pending messages are drained or re-queued.
+
+## 4. Delivery semantics and ack protocol
+
+1. Worker fetches the request (`Fetch(batch=min(free_slots, N))`) so its in-flight count never exceeds `max_concurrency`.
+2. Validate the envelope and schema, and check that `to.role` (when present) equals the worker's bound role. A malformed or mis-addressed message is acked-and-terminated (`Term`) and a `task.failed` with an error is sent, so it is not redelivered forever.
+3. `POST …/attempts` to the registry (idempotent on task + agent). Outcomes:
+   - `201` / existing own attempt → proceed
+   - `409` terminal or leased by another → `Ack` and drop (a duplicate delivery)
+4. While working, the SDK sends `msg.InProgress()` and `…/progress` every `ack_wait/3`. A harness runner sends them only while the harness process is alive and the task deadline has not passed (07 §3.5).
+5. After the registry confirms the result and `…/complete` returns `200`, `Ack` the request. **A crash before this point causes redelivery**, and idempotent registration (same `request_id` and attempt) absorbs it.
+6. On a retryable failure: call `…/fail`, then `Nak(delay)`, or `Term` if the registry says retries are exhausted.
+7. Cancel: a `task.cancel` on the agent subject sets a cancellation flag the task context exposes (`task.cancelled`). The handler decides when to stop.
+
+Dedup: the SDK keeps a bounded in-memory LRU of recent `message_id`s as a fast path. The authoritative dedup is the registry's attempt logic and `request_id`.
+
+## 5. Who may publish what
+
+| Publisher | Subjects |
+|---|---|
+| Registry (outbox) | `project.*.role.*.request`, `project.*.agent.*.message`, `project.*.event.>` |
+| Agent | `registry.agent.heartbeat`, `registry.agent.register`; JetStream publish to `project.{p}.event.task.progress` (own project only); direct requests per policy |
+| Agent subscribe | Its own `DIRECT` consumer inbox, its role consumer, permitted `EVENTS` consumers, plus `_INBOX.>` for request/reply |
+
+The model inside an agent harness has no NATS access at all. Only the runner process holds the NATS credentials (07 §3).
+
+Direct agent-to-agent messages and quick request/reply (Core) use the `project.{p}.agent.{id}.message` subject. They are for ephemeral queries only (loss acceptable). Anything durable goes through the registry so it gets an audit row and the outbox guarantees.
+
+## 6. Core NATS use
+
+- Heartbeats (every 10 s) and quick liveness/capability queries. Loss is acceptable.
+- Short request/reply between agents uses a timeout (default 5 s) and the SDK surfaces the timeout. It never falls back silently to a durable path.
+
+## 7. Tasks (checklist)
+
+- [ ] `streams.json` and apply logic with update-if-exists semantics (M1)
+- [ ] `natsx.Provisioner`: create/delete consumers on membership change; reconcile command (M4)
+- [ ] Outbox → `PublishMsg` with `Nats-Msg-Id` and ack check (03 §7)
+- [ ] Subject builders and token validation shared with 04
+- [ ] SDK consumer binding and fetch loop with concurrency cap and `InProgress` timer (07)
+- [ ] Integration tests: single delivery to exactly one of N workers, broadcast to two roles, offline agent drains, redelivery after crash, `max_deliver` exhaustion, NATS restart while the outbox holds events
+- [ ] Doc: `deploy/nats/README.md` with a subject / stream / consumer diagram
+
+**Done when:** with 3 planner workers and 100 requests, each request is processed by exactly one worker, none is lost across a NATS restart, and per-worker in-flight never exceeds `max_concurrency`.

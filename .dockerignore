@@ -1,0 +1,6 @@
+**
+!registry/
+!registry/**
+!deploy/
+!deploy/nats/
+!deploy/nats/streams.json

@@ -1,0 +1,15 @@
+.env
+deploy/.env
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.agentbus/
+.cache/
+build/
+/.agents/
+/.aws/
+/.codex/
+/.vscode/settings.json
