@@ -19,7 +19,7 @@ The four demo NATS accounts have separate passwords and explicit pull and acknow
 
 ```sh
 docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec -T registryd /app/busctl issue-creds AGENT
-docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec -T registryd /app/busctl acl PROJECT ROLE AGENT
+docker compose --env-file deploy/.env -f deploy/docker-compose.yml exec -T registryd /app/busctl acl PROJECT MODULE ROLE AGENT
 ```
 
 Store the returned registry token securely. Apply the rendered ACL to a separate NATS user in the server configuration and reload NATS. `busctl revoke-creds KEY` revokes the REST token; NATS access is controlled independently by the server configuration. Worker role changes likewise require applying the updated NATS ACL.

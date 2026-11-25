@@ -12,7 +12,7 @@ Order: **Python (reference, M5)** → Go (M7) → Java (after). The Python SDK d
 ├─────────────────────────────────────────────┤
 │ TaskContext · Document · PublishResult       │  task lifecycle, pull/publish
 ├─────────────────────────────────────────────┤
-│ Runtime: worker loop, concurrency, leases,   │
+│ Runtime: queue dispatch, worker pool, leases,│
 │          retry/backoff, dedup, cancellation  │
 ├──────────────┬──────────────┬───────────────┤
 │ RegistryClient│ BusClient    │ ArtifactClient │  transport adapters
@@ -28,7 +28,7 @@ Each transport adapter has an interface and an in-memory fake, so handler code a
 
 ### 2.1 Identity and configuration
 - Load `AGENTBUS_*` env / file config. Authenticate to the registry with a bearer token and to NATS with the issued credentials. Token refresh, if tokens expire.
-- The SDK runtime serves one worker backed by one project membership (D12). On startup it registers or verifies, begins heartbeats, and reads its membership (`GET members/me`): the single role, its instructions and the local directory. An agent that is a member of several projects uses one worker per project.
+- In the module hierarchy, the Agent Bus client serves a configured project/module/role queue. On startup it registers or verifies, begins heartbeats, and reads its authorized role configuration, skills and local directory. It dispatches each delivery to an eligible worker or starts a worker under configured limits; workers remain role-scoped.
 
 ### 2.2 Protocol layer
 - Generated models for the envelope and events. Document model with front-matter parse/serialize that follows 04 §1.4 exactly.
@@ -39,25 +39,26 @@ Each transport adapter has an interface and an in-memory fake, so handler code a
 - Typed methods per endpoint (generated from `openapi.yaml`). Automatic `Idempotency-Key` on mutations (stable across the SDK's own retries). Retry with jittered backoff on 5xx/429/network errors only. Maps problem+json to typed exceptions (`StaleBase`, `NotPublished`, `Forbidden`, `ChecksumMismatch`, `LeaseConflict`…).
 
 ### 2.4 BusClient
-- Binds to the **pre-provisioned** durable consumers (05 §3) of the bound membership: its one role consumer and the agent's direct consumer in that project. Fetch execution work when the worker is free. Ack/Nak/Term/InProgress helpers. Core NATS heartbeat publisher. Reconnect with resubscribe and no message loss (JetStream handles replay).
+- Binds to the **pre-provisioned** durable consumers (05 §3): the module-role queue and the client's direct consumer. It receives work independently of worker availability; the runtime dispatches each delivery to an eligible worker or starts one within configured limits. Ack/Nak/Term/InProgress helpers. Core NATS heartbeat publisher. Reconnect with resubscribe and no message loss (JetStream handles replay).
 - BusClient is internal to the runtime. Handler code, and in particular a model inside a harness, never sees subjects, acks or leases.
 
 ### 2.5 ArtifactClient
 - Presigned PUT/GET over HTTPS (streamed, multipart, resumable), sha256 verification on download, path containment (06 §3, §5), local cache keyed by sha256.
 
 ### 2.6 Workspace manager
-- Per-task scratch directory under the bound membership's `local_directory` (configurable root). Layout: `{local_directory}/.agentbus/{task_id}/inputs|outputs/`. The SDK never uploads anything except files explicitly passed to `publish_result`. No sync, no scanning (principle 5).
+- Per-task workspace under the bound membership's `local_directory` (configurable root). Layout: `{local_directory}/{task_id}/doc/` and `input/`. The SDK pulls exact referenced Markdown revisions into `input/{document_id}-{revision}.md` and marks the files and directory read-only. Repository skill templates tell the role how to use this workspace. The SDK never uploads anything except files explicitly passed to `publish_result`; no sync or workspace scanning (principle 5).
 - Clean-up policy (keep on failure for debugging, delete on success, configurable).
 
 ### 2.7 Runtime / task lifecycle
 Implements the ack protocol of 05 §4 exactly:
 
 ```text
-fetch → validate (incl. role assertion) → registry.attempt(start) → [handler runs; auto progress/InProgress heartbeat]
+fetch → validate (incl. module-role assertion) → select/start worker → registry.attempt(start) → [handler runs; auto progress/InProgress heartbeat]
       → handler returns / calls task.complete(result_ref) → registry.complete → ack
       → exception → classify → registry.fail(retryable) → nak(backoff) | term
 ```
 - Execution: at most one running task per worker. In the planned session model, parked sessions do not use that slot; mailbox and lease housekeeping are not task execution.
+- The Agent Bus client routes a retry or resumed task to its registry-bound worker; a new task may use an available worker or start a new one.
 - Retry classes: transient infra errors (retry the SDK call), handler exceptions (retryable per user policy, default retryable up to `max_attempts`), `PermanentError` (not retryable), `Cancelled`.
 - Graceful shutdown: stop fetching, let in-flight tasks finish (with a timeout), then nak the remainder.
 - Dedup LRU on `message_id`, with `LeaseConflict` → ack-and-drop.
@@ -117,7 +118,7 @@ Design §9.1, decision D13. A harness owns its own model loop, so it cannot be r
 JetStream ─► BusClient ─► runtime (attempt, lease, retry, ack) ─► harness adapter
                                                                   ├─ pre-check: task already has a result? → complete, skip launch
                                                                   ├─ open MCP endpoint bound to (task_id, attempt), per-attempt token
-                                                                  ├─ spawn harness headless, cwd = local_directory, fresh conversation
+                                                                  ├─ spawn harness headless, cwd = task doc/ workspace, fresh conversation
                                                                   │    prompt = task subject + description + input refs + definition of done
                                                                   └─ wait for exit | deadline | cancel, then close the endpoint
 harness exit ─► runner reads the task from the registry ─► result recorded → registry.complete → Ack
@@ -127,7 +128,7 @@ harness exit ─► runner reads the task from the registry ─► result record
 ### 3.3 Identity and role
 
 - **Bound, not claimed.** Agent, project and role come from the runner's credentials and its membership. The facade fills `from`, `project_id`, `trace_id` and `task_id`; no tool accepts them as arguments.
-- **Static role environment.** `agentbus init` reads `GET members/me` and writes, into the local directory, the harness's instruction file (role instructions, then project instructions), its MCP configuration and its tool allowlist. The runner re-renders them at start-up so registry changes take effect.
+- **Role skills and static environment.** `agentbus init` reads `GET members/me` and makes the role's configured skill files available to the harness, alongside role/project instructions, MCP configuration and tool allowlist. Skills explain role workflows, including how to use the task's `doc/` and `input/` directories. The runner refreshes the environment at start-up so configuration changes take effect.
 - **Task prompt carries only the task.** Role text is not repeated per task. The role in the request is an assertion checked by the runtime (05 §4 step 2).
 - **Fresh conversation per task.** The persistent environment provides focus; a conversation reused across tasks would leak context between traces and degrade under compaction.
 - **Tool list follows permissions.** `delegate_task` is listed only with `task.create`. The registry still authorizes every call.
@@ -149,8 +150,8 @@ Tools only. MCP prompts, resources and notifications are supported unevenly acro
 | Tool | Behaviour |
 |---|---|
 | `get_task()` | Subject, description, input refs, deadline, definition of done |
-| `pull_document(id, revision)` | Downloads into `.agentbus/{task_id}/inputs/`, returns the path and front matter. Exact revision required. |
-| `publish_result(subject, content_path, files?, recipients?, history?, output_key="result")` | Reserve → upload → publish. `history` defaults to the task inputs. Returns the reference. |
+| `pull_document(id, revision)` | Downloads the exact revision into `{task_id}/input/{id}-{revision}.md`, returns the path and front matter. |
+| `publish_result(subject, content_path, files?, recipients?, history?, output_key="result")` | Reserve → upload → publish. The selected Markdown and files may come from the task's `doc/` workspace. `history` defaults to the task inputs. Returns the reference. |
 | `report_progress(note)` | Emits `task.progress` |
 | `fail_task(reason, retryable)` | Records a failure reason for the runner to report |
 | `lineage(id, revision, direction)` | Read-only lineage query |
@@ -162,7 +163,7 @@ There is deliberately no `next_task`, `complete_task` or `ack`. Registry validat
 
 - **Completion is the runner's decision.** After the harness exits, the runner completes the task if the registry has a result for it. Exit without a result, or a `fail_task` call, is a failure classified as in §2.7.
 - **Redelivery pre-check.** Before launching, the runner reads the task. If a result is already recorded (crash after publish, F2), it completes without running the harness again.
-- **Idempotent publish per task and output.** The key is `{request_id}:{output_key}`. Model output differs between runs, so a blind retry would hit the registry's request-hash conflict (03 §10). The facade therefore checks what the task has already published before reserving: the task's result reference in the registry, plus a per-task journal at `.agentbus/{task_id}/published.json`. It returns the existing reference instead of publishing again. First publish wins; revising an output inside the same task is not supported in the MVP.
+- **Idempotent publish per task and output.** The key is `{request_id}:{output_key}`. Model output differs between runs, so a blind retry would hit the registry's request-hash conflict (03 §10). The facade therefore checks what the task has already published before reserving: the task's result reference in the registry, plus a per-task journal at `{task_id}/doc/published.json`. It returns the existing reference instead of publishing again. First publish wins; revising an output inside the same task is not supported in the MVP.
 - **Liveness is the process, bounded by a deadline.** `InProgress` and `…/progress` are sent only while the harness process is alive. At `task_timeout_s` (or the task deadline) the runner kills the process group and fails the attempt as retryable.
 - **Cancellation.** `task.cancel` terminates the harness process group; the attempt ends `cancelled`.
 - **Concurrency.** A runner serves one worker and never executes two task sessions at once, including a recheck wake-up while another task is running.

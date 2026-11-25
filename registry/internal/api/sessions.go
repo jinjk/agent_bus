@@ -174,7 +174,7 @@ func (s *Server) replyRecheck(q *Request) (any, int, error) {
 		document = ref
 	}
 	t["_sender_session"] = t["sender_session_ref"]
-	if err = s.event(q, "task.recheck.replied", t, M{"agent_id": t["bound_worker_id"]}, document, M{"answer": answer}, mid); err != nil {
+	if err = s.event(q, "task.recheck.replied", t, M{"agent_id": t["bound_worker_agent_id"]}, document, M{"answer": answer}, mid); err != nil {
 		return nil, 0, err
 	}
 	if _, err = q.Tx.Exec(q.Ctx, `UPDATE task_rechecks SET reply_id=$2 WHERE question_id::text=$1`, mid, t["_event_id"]); err != nil {
@@ -208,7 +208,7 @@ func (s *Server) taskHistory(q *Request) (any, int, error) {
 	if err != nil {
 		return nil, 0, err
 	}
-	if !q.Admin && q.Agent != text(t, "created_by_agent_id") && q.Agent != text(t, "bound_worker_id") && q.Agent != text(t, "assigned_agent_id") {
+	if !q.Admin && q.Agent != text(t, "created_by_agent_id") && q.Agent != text(t, "bound_worker_agent_id") && q.Agent != text(t, "assigned_agent_id") {
 		return nil, 0, problem(403, "Forbidden", "task history is restricted to its participants")
 	}
 	after := q.HTTP.URL.Query().Get("after")
@@ -224,7 +224,11 @@ func (s *Server) taskHistory(q *Request) (any, int, error) {
 }
 
 func (s *Server) roleStatus(q *Request) (any, int, error) {
-	items, err := store.Many(q.Ctx, q.Tx, `SELECT jsonb_build_object('worker_id',m.agent_id,'role',m.role_id,
+	module := param(q, "module")
+	if module == "" {
+		module = "default"
+	}
+	items, err := store.Many(q.Ctx, q.Tx, `SELECT jsonb_build_object('worker_id',m.agent_id,'module_id',m.module_id,'role',m.role_id,
  'liveness',CASE WHEN a.status='disabled' THEN 'disabled' WHEN w.expires_at>clock_timestamp() THEN 'online' ELSE 'offline' END,
  'tasks',COALESCE((SELECT jsonb_agg(jsonb_build_object('task_id',t.task_id,'status',t.status,
  'session_ref',x.session_ref,'activity',CASE WHEN t.status='running' AND x.lease_expires_at>clock_timestamp()
@@ -232,8 +236,8 @@ func (s *Server) roleStatus(q *Request) (any, int, error) {
  THEN COALESCE(x.activity,'unknown') ELSE 'unknown' END,
  'activity_at',x.activity_at,'updated_at',t.updated_at) ORDER BY t.task_id)
  FROM tasks t LEFT JOIN task_attempts x ON (x.project_id,x.task_id,x.attempt)=(t.project_id,t.task_id,t.attempt_count)
- WHERE t.project_id=m.project_id AND t.bound_worker_id=m.agent_id AND t.status IN ('pending','running','waiting_for_recheck')),'[]'))
+ WHERE t.project_id=m.project_id AND t.bound_worker_agent_id=m.agent_id AND t.status IN ('pending','running','waiting_for_recheck')),'[]'))
  FROM project_members m JOIN agents a USING(agent_id) LEFT JOIN worker_runners w USING(project_id,agent_id)
- WHERE m.project_id=$1 AND m.role_id=$2 ORDER BY m.agent_id`, q.Project, param(q, "role"))
+ WHERE m.project_id=$1 AND m.module_id=$2 AND m.role_id=$3 ORDER BY m.agent_id`, q.Project, module, param(q, "role"))
 	return M{"workers": items, "as_of": time.Now().UTC()}, 200, err
 }

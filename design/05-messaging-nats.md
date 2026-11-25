@@ -5,13 +5,13 @@ Communication plane (design §6). Carries references and small payloads only. Th
 ## 1. Subjects
 
 ```text
-project.{project_id}.role.{role}.request        # work queue: tasks to a role
+{project_id}.{module_id}.{role_id}              # work queue: tasks to a module role
 project.{project_id}.agent.{agent_id}.message   # direct: completions, failures, cancels, stale notices
 project.{project_id}.event.{event_type}         # broadcast: result.published, task.*, dependency.changed
 registry.agent.register | heartbeat | unregister   # Core NATS (ephemeral)
 ```
 
-`{event_type}` keeps dots (e.g. `result.published`), so subscribers can use `project.P.event.>`. All variable tokens are validated against the ID patterns in 04 §3 before they are interpolated into a subject, in both the registry and the SDKs.
+The role work-queue subject is exactly `{project_id}.{module_id}.{role_id}` (for example, `proj1.billing.planner`): no `project` prefix, `request` suffix, worker token, or task token. Task type and identity are in the message envelope. `{event_type}` keeps dots (e.g. `result.published`), so subscribers can use `project.P.event.>`. All variable tokens are validated against the ID patterns in 04 §3 before they are interpolated into a subject, in both the registry and the SDKs. The stream retains the legacy `project.{project_id}.role.{role_id}.request` subject during rollout; SDKs bind the compatibility consumer only for the `default` module.
 
 ## 2. Streams
 
@@ -19,7 +19,7 @@ Defined in `deploy/nats/streams.json`, applied idempotently.
 
 | Stream | Subjects | Retention | Storage | Limits | Notes |
 |---|---|---|---|---|---|
-| `TASKS` | `project.*.role.*.request` | WorkQueue | file | max_age 7d, max_msgs per subject 10k | One consumer per (project, role); consumers must have non-overlapping filters, which the WorkQueue policy requires |
+| `TASKS` | `*.*.*` | WorkQueue | file | max_age 7d, max_msgs per subject 10k | One consumer per (project, module, role); consumers must have non-overlapping filters, which the WorkQueue policy requires |
 | `DIRECT` | `project.*.agent.*.message` | Limits | file | max_age 7d | A durable consumer per agent; an offline agent drains the backlog on return |
 | `EVENTS` | `project.*.event.>` | Limits | file | max_age 30d | Broadcast. Each interested role/agent has its own durable consumer (a filtered subset) |
 
@@ -32,14 +32,15 @@ Defined in `deploy/nats/streams.json`, applied idempotently.
 
 | Consumer | Type | Config |
 |---|---|---|
-| `role-{project}-{role}` on `TASKS` | **Durable pull**, shared by all agents of the role (competing workers) | `filter_subject=project.{p}.role.{r}.request`, `ack_policy=explicit`, `ack_wait=60s` (extended with `InProgress` while working), `max_deliver=5`, bounded `max_ack_pending` across the consumer, `backoff=[5s,30s,2m,5m]`, `deliver_policy=all` |
+| `role-{project}-{module}-{role}` on `TASKS` | **Durable pull**, shared by Agent Bus clients serving the module role | `filter_subject={p}.{m}.{r}`, `ack_policy=explicit`, `ack_wait=60s` (extended with `InProgress` while working), `max_deliver=5`, bounded `max_ack_pending` across the consumer, `backoff=[5s,30s,2m,5m]`, `deliver_policy=all` |
 | `agent-{project}-{agent}` on `DIRECT` | Durable pull, one per agent per project | `filter_subject=project.{p}.agent.{a}.message`, same ack settings |
 | `evt-{project}-{agent}-{type}` on `EVENTS` | Durable pull, created by SDK subscription request | `filter_subject` for the types the agent asked for; allowed only for the member's project |
 
-Provisioning: the registry creates and deletes consumers when membership changes (03 §2). `busctl bootstrap --project` can also reconcile them. Agents never create or delete consumers, since their ACLs don't allow it (08). The SDK binds to existing durables only.
+Provisioning: the registry periodically provisions a shared durable consumer for each module-role membership and a direct consumer for each agent. `busctl acl PROJECT MODULE ROLE AGENT` prints the required client permissions. The current implementation does not automatically delete obsolete consumers. Agent Bus clients never create or delete consumers; the client binds to its durable module-role consumer and dispatches deliveries to a suitable local worker context.
 
 Rules:
-- An agent has exactly one role per project (D12). A worker therefore binds exactly one role consumer and one direct consumer per project, and a message on the agent's direct subject never needs a role to be routed.
+- A work-queue subject addresses a project module role, not a worker. The Agent Bus client assigns each received task to an eligible existing worker or starts a worker according to its configured policy; worker identity is not part of the subject.
+- A worker handles one active task at a time. A task's worker binding is recorded by the registry after claim; retries and resumes must honor that binding.
 - Multiple roles receiving a broadcast: use `EVENTS` with one consumer per role (or per agent). Never share a consumer across roles.
 - A direct-addressed task (`assigned_agent`) is published to the agent's `DIRECT` subject (type `inference.request`), not the role queue. If that agent is not a member, the registry rejects the task at creation.
 - Agent-name or role changes: consumers are replaced, not renamed. The old consumer is deleted after its pending messages are drained or re-queued.
@@ -60,15 +61,15 @@ Dedup: the SDK keeps a bounded in-memory LRU of recent `message_id`s as a fast p
 
 ### D14 (planned): delivery after a worker binds a task
 
-The shared role consumer handles initial routing, not reassignment. Route resumes to the bound worker, and use the registry's dispatch and runner-generation checks to reject stale deliveries. Persist the pause and recheck outbox event before acknowledging the original dispatch; do not hold its JetStream message open while waiting for an answer. Persist rechecks in a durable mailbox so a sender can still answer if the source session closes. A queued resume waits for the worker's execution slot.
+The shared module-role consumer delivers work to the Agent Bus client, which dispatches it to a local worker context within `max_concurrency`. A resumed task must go to its already bound context; use the registry's dispatch and runner-generation checks to reject stale deliveries. Persist the pause and recheck outbox event before acknowledging the original dispatch; do not hold its JetStream message open while waiting for an answer. Persist rechecks in a durable mailbox so a sender can still answer if the source session closes. A queued resume waits for the bound context's execution slot.
 
 ## 5. Who may publish what
 
 | Publisher | Subjects |
 |---|---|
-| Registry (outbox) | `project.*.role.*.request`, `project.*.agent.*.message`, `project.*.event.>` |
+| Registry (outbox) | `*.*.*` (module-role tasks), `project.*.agent.*.message`, `project.*.event.>` |
 | Agent | `registry.agent.heartbeat`, `registry.agent.register`; JetStream publish to `project.{p}.event.task.progress` (own project only); direct requests per policy |
-| Agent subscribe | Its own `DIRECT` consumer inbox, its role consumer, permitted `EVENTS` consumers, plus `_INBOX.>` for request/reply |
+| Agent Bus client subscribe | Its module-role durable consumer, its own `DIRECT` consumer inbox, permitted `EVENTS` consumers, plus `_INBOX.>` for request/reply |
 
 The model inside an agent harness has no NATS access at all. Only the runner process holds the NATS credentials (07 §3).
 

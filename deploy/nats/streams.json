@@ -1,5 +1,5 @@
 [
- {"name":"TASKS","subjects":["project.*.role.*.request"],"retention":"workqueue","storage":"file","max_age":604800000000000,"max_msgs_per_subject":10000,"max_bytes":1073741824,"discard":"new","duplicate_window":600000000000,"num_replicas":1},
+ {"name":"TASKS","subjects":["*.*.*","project.*.role.*.request"],"retention":"workqueue","storage":"file","max_age":604800000000000,"max_msgs_per_subject":10000,"max_bytes":1073741824,"discard":"new","duplicate_window":600000000000,"num_replicas":1},
  {"name":"DIRECT","subjects":["project.*.agent.*.message"],"retention":"limits","storage":"file","max_age":604800000000000,"max_bytes":1073741824,"duplicate_window":600000000000,"num_replicas":1},
  {"name":"EVENTS","subjects":["project.*.event.>"],"retention":"limits","storage":"file","max_age":2592000000000000,"max_bytes":1073741824,"duplicate_window":600000000000,"num_replicas":1}
 ]

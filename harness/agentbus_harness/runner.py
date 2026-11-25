@@ -35,7 +35,8 @@ class EmbeddedServer(uvicorn.Server):
 class TaskTools:
     def __init__(self, task: TaskContext):
         self.task = task
-        self.root = task.workspace / f"attempt-{task.attempt}"
+        self.root = task.doc_dir
+        self.input_dir = task.input_dir
         self.failure: tuple[str, bool] | None = None
         self.parked = asyncio.Event()
         self.lock = asyncio.Lock()
@@ -56,11 +57,11 @@ class TaskTools:
             self.server.add_tool(tool)
 
     def get_task(self) -> dict[str, Any]:
-        """Read the current task's subject, description, exact inputs, and deadline."""
+        """Read task details, exact inputs, deadline, and the assigned role skills."""
         return {
             key: self.task.task[key]
-            for key in ("subject", "description", "inputs", "deadline")
-        }
+            for key in ("module_id", "subject", "description", "inputs", "deadline")
+        } | {"skills": self.task.skills}
 
     def _input(self, doc_id: str, revision: str) -> dict[str, str]:
         ref = {"id": doc_id, "revision": revision}
@@ -69,7 +70,7 @@ class TaskTools:
         return ref
 
     async def pull_document(self, doc_id: str, revision: str) -> dict[str, Any]:
-        """Read a pinned task input as inert text and save its body to the task directory."""
+        """Read a pinned task input as inert text from the read-only input directory."""
         ref = self._input(doc_id, revision)
         try:
             document = await self.task.pull_document(ref)
@@ -77,9 +78,10 @@ class TaskTools:
             raise ToolError(exc.code) from None
         except Exception:
             raise ToolError("Unable to read the input") from None
-        relative = f"inputs/{doc_id}-{revision}.md"
-        path = workspace_file(self.root, relative)
-        path.write_bytes(document.body.encode())
+        relative = f"../input/{doc_id}-{revision}.md"
+        path = self.input_dir / f"{doc_id}-{revision}.md"
+        if not path.is_file():
+            raise ToolError("Input revision is not present in the task workspace")
         return {
             "path": relative,
             "frontmatter": document.metadata,
@@ -89,12 +91,12 @@ class TaskTools:
     async def publish_result(
         self, subject: str, content_path: str, recipients: list[str] | None = None
     ) -> dict[str, str]:
-        """Publish a Markdown output from the task's outputs directory; first result wins."""
+        """Publish a Markdown output from doc/; first result wins."""
         async with self.lock:
             state = await self.task.agent.request("GET", self.task.path)
             if state["result"] is not None:
                 return state["result"]
-            path = workspace_file(self.root / "outputs", content_path)
+            path = workspace_file(self.root, content_path)
             try:
                 with path.open("rb") as handle:
                     content = handle.read(MAX_ENTRY + 1)
@@ -139,7 +141,9 @@ class TaskTools:
 
     async def list_role_status(self, role: str) -> dict:
         """List workers and their reported task activity for a role."""
-        return await self.task.agent.role_status(role)
+        return await self.task.agent.role_status(
+            role, self.task.task.get("module_id", "default")
+        )
 
     async def list_session_rechecks(self) -> dict:
         """Read pending questions addressed to this agent session."""
@@ -174,8 +178,7 @@ class TaskTools:
 
     @asynccontextmanager
     async def endpoint(self):
-        for directory in ("inputs", "outputs"):
-            (self.root / directory).mkdir(parents=True, exist_ok=True)
+        self.root.mkdir(parents=True, exist_ok=True)
         app = self.server.streamable_http_app()
         token = secrets.token_urlsafe(32)
         expected = f"Bearer {token}".encode()

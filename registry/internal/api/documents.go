@@ -5,9 +5,12 @@ import (
 	"agentbus/registry/internal/s3x"
 	"agentbus/registry/internal/store"
 	"bytes"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/jackc/pgx/v5"
+	"strings"
 	"time"
 )
 
@@ -30,7 +33,7 @@ func (s *Server) requirement(q *Request) (any, int, error) {
 	if e != nil {
 		return nil, 0, e
 	}
-	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO tasks(project_id,task_id,trace_id,kind,subject,created_by_agent_id,status,max_attempts) VALUES($1,$2,$3,'root',$4,$5,'completed',1)`, q.Project, tid, trace, text(q.Body, "subject"), q.Agent)
+	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO tasks(project_id,task_id,trace_id,kind,subject,created_by_agent_id,module_id,status,max_attempts) VALUES($1,$2,$3,'root',$4,$5,$6,'completed',1)`, q.Project, tid, trace, text(q.Body, "subject"), q.Agent, text(q.Member, "module_id"))
 	if e != nil {
 		return nil, 0, e
 	}
@@ -153,7 +156,19 @@ func (s *Server) reserve(q *Request) (any, int, error) {
 		}
 	}
 	rev := fmt.Sprintf("R%d", seq)
-	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO document_revisions(project_id,document_id,revision,revision_seq,trace_id,task_id,author_agent_id,author_role,storage_uri,previous_revision,attempt) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, q.Project, id, rev, seq, trace, tid, q.Agent, q.Role, "s3://"+s.Config.S3Bucket+"/"+key(q.Project, id, rev, "result.md"), nullable(previous), attempt)
+	storageID, e := newStorageID()
+	if e != nil {
+		return nil, 0, e
+	}
+	workerID := text(t, "bound_worker_id")
+	if workerID == "" {
+		workerID = q.Agent
+	}
+	storageObject, e := taskScopedKey(q.Project, text(t, "module_id"), q.Role, workerID, tid, storageID, "result.md")
+	if e != nil {
+		return nil, 0, e
+	}
+	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO document_revisions(project_id,document_id,revision,revision_seq,trace_id,task_id,author_agent_id,author_role,storage_uri,previous_revision,attempt,storage_id,storage_layout) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'task-scoped')`, q.Project, id, rev, seq, trace, tid, q.Agent, q.Role, "s3://"+s.Config.S3Bucket+"/"+storageObject, nullable(previous), attempt, storageID)
 	if e != nil {
 		return nil, 0, e
 	}
@@ -166,6 +181,49 @@ func (s *Server) reserve(q *Request) (any, int, error) {
 	return s.reservation(q, id, rev)
 }
 func key(p, id, rev, path string) string { return p + "/documents/" + id + "/" + rev + "/" + path }
+func newStorageID() (string, error) {
+	raw := make([]byte, 16)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
+}
+func taskScopedKey(project, module, role, worker, task, storageID, path string) (string, error) {
+	if !protocol.Project.MatchString(project) || !protocol.Token.MatchString(module) || !protocol.Token.MatchString(role) || !protocol.Token.MatchString(worker) || !protocol.Token.MatchString(task) {
+		return "", fmt.Errorf("invalid task-scoped storage component")
+	}
+	if decoded, err := hex.DecodeString(storageID); err != nil || len(storageID) != 32 || len(decoded) != 16 {
+		return "", fmt.Errorf("invalid storage ID")
+	}
+	if path == "result.md" {
+		return fmt.Sprintf("%s/%s/%s/%s/%s/documents/%s.md", project, module, role, worker, task, storageID), nil
+	}
+	if err := protocol.Path(path); err != nil {
+		return "", err
+	}
+	rel := strings.TrimPrefix(path, "files/")
+	return fmt.Sprintf("%s/%s/%s/%s/%s/documents/%s.files/%s", project, module, role, worker, task, storageID, rel), nil
+}
+
+func revisionKey(bucket string, r M, path string) (string, error) {
+	if text(r, "storage_layout") == "legacy" {
+		return key(text(r, "project_id"), text(r, "document_id"), text(r, "revision"), path), nil
+	}
+	uri := text(r, "storage_uri")
+	prefix := "s3://" + bucket + "/"
+	if !strings.HasPrefix(uri, prefix) || !strings.HasSuffix(uri, ".md") {
+		return "", fmt.Errorf("invalid task-scoped storage URI")
+	}
+	base := strings.TrimSuffix(strings.TrimPrefix(uri, prefix), ".md")
+	if path == "result.md" {
+		return base + ".md", nil
+	}
+	if err := protocol.Path(path); err != nil {
+		return "", err
+	}
+	return base + ".files/" + strings.TrimPrefix(path, "files/"), nil
+}
+
 func (s *Server) reservation(q *Request, id, rev string) (any, int, error) {
 	v, e := store.One(q.Ctx, q.Tx, `SELECT jsonb_build_object('id',document_id,'revision',revision,'trace_id',trace_id,'task_id',task_id,'project_id',project_id,'from',author_role,'previous_revision',previous_revision,'reserved_until',reserved_until,'status',status) FROM document_revisions WHERE project_id=$1 AND document_id=$2 AND revision=$3`, q.Project, id, rev)
 	return v, 201, e
@@ -260,7 +318,11 @@ func (s *Server) uploads(q *Request) (any, int, error) {
 	}
 	urls := M{}
 	for _, o := range objects {
-		u, e := s.S3.PutURL(q.Ctx, key(q.Project, text(r, "document_id"), text(r, "revision"), o.Path), o)
+		objectKey, err := revisionKey(s.Config.S3Bucket, r, o.Path)
+		if err != nil {
+			return nil, 0, err
+		}
+		u, e := s.S3.PutURL(q.Ctx, objectKey, o)
 		if e != nil {
 			return nil, 0, e
 		}
@@ -299,7 +361,11 @@ func (s *Server) publish(q *Request) (any, int, error) {
 	var entry s3x.Object
 	files := []s3x.Object{}
 	for _, o := range objects {
-		data, version, e := s.S3.Verify(q.Ctx, key(q.Project, id, rev, o.Path), o, 64<<20)
+		objectKey, err := revisionKey(s.Config.S3Bucket, r, o.Path)
+		if err != nil {
+			return nil, 0, err
+		}
+		data, version, e := s.S3.Verify(q.Ctx, objectKey, o, 64<<20)
 		if e != nil {
 			return nil, 0, problem(422, "ChecksumMismatch", "object missing or checksum/size mismatch: "+o.Path)
 		}
@@ -421,7 +487,11 @@ func (s *Server) document(q *Request) (any, int, error) {
 	if text(r, "status") != "published" {
 		return nil, 0, problem(404, "NotPublished", "revision not published")
 	}
-	url, e := s.S3.GetURL(q.Ctx, key(q.Project, text(r, "document_id"), text(r, "revision"), "result.md"), text(r, "object_version"))
+	objectKey, e := revisionKey(s.Config.S3Bucket, r, "result.md")
+	if e != nil {
+		return nil, 0, e
+	}
+	url, e := s.S3.GetURL(q.Ctx, objectKey, text(r, "object_version"))
 	if e != nil {
 		return nil, 0, e
 	}
@@ -432,7 +502,11 @@ func (s *Server) document(q *Request) (any, int, error) {
 		return nil, 0, e
 	}
 	for _, f := range files {
-		u, e := s.S3.GetURL(q.Ctx, key(q.Project, text(r, "document_id"), text(r, "revision"), text(f, "path")), text(f, "object_version"))
+		objectKey, err := revisionKey(s.Config.S3Bucket, r, text(f, "path"))
+		if err != nil {
+			return nil, 0, err
+		}
+		u, e := s.S3.GetURL(q.Ctx, objectKey, text(f, "object_version"))
 		if e != nil {
 			return nil, 0, e
 		}

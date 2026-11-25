@@ -39,6 +39,7 @@ class Config:
     nats_url: str = "nats://localhost:4222"
     nats_password: str = field(default="", repr=False)
     workspace: Path | None = None
+    templates_dir: Path | None = None
 
     @classmethod
     def from_env(cls) -> Config:
@@ -52,6 +53,9 @@ class Config:
             workspace=Path(os.environ["AGENTBUS_WORKSPACE"])
             if "AGENTBUS_WORKSPACE" in os.environ
             else None,
+            templates_dir=Path(os.environ["AGENTBUS_TEMPLATES_DIR"])
+            if "AGENTBUS_TEMPLATES_DIR" in os.environ
+            else Path(__file__).resolve().parents[3] / "templates",
         )
 
 
@@ -61,6 +65,7 @@ class Document:
     body: str
     attachments: list[dict[str, Any]]
     agent: Agent
+    raw: bytes = b""
 
     @property
     def ref(self) -> Ref:
@@ -146,8 +151,10 @@ class Agent:
     async def membership(self) -> dict:
         return await self.request("GET", self.prefix + "/members/me")
 
-    async def role_status(self, role: str) -> dict:
-        return await self.request("GET", f"{self.prefix}/roles/{role}/status")
+    async def role_status(self, role: str, module_id: str = "default") -> dict:
+        return await self.request(
+            "GET", f"{self.prefix}/modules/{module_id}/roles/{role}/status"
+        )
 
     async def recheck_inbox(self) -> dict:
         return await self.request("GET", f"{self.prefix}/rechecks")
@@ -191,7 +198,7 @@ class Agent:
             info["download_url"], info["checksum_sha256"], info["size_bytes"], MAX_ENTRY
         )
         metadata, body = parse_document(entry)
-        return Document(metadata, body.decode(), info["attachments"], self)
+        return Document(metadata, body.decode(), info["attachments"], self, entry)
 
     async def publish(
         self,

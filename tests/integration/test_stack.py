@@ -106,11 +106,15 @@ async def test_worker_acl():
     )
     try:
         js = connection.jetstream()
-        authorized = await js.consumer_info("TASKS", "role-PROJECT-001-planner")
+        authorized = await js.consumer_info(
+            "TASKS", "role-11-PROJECT-001-7-default-7-planner-"
+        )
         assert (
             authorized.config.filter_subject
-            == "project.PROJECT-001.role.planner.request"
+            == "PROJECT-001.default.planner"
         )
+        legacy = await js.consumer_info("TASKS", "role-PROJECT-001-planner")
+        assert legacy.config.filter_subject == "project.PROJECT-001.role.planner.request"
         for subject in (
             "project.PROJECT-001.role.planner.request",
             "$JS.API.CONSUMER.INFO.TASKS.role-PROJECT-001-reviewer",
@@ -366,7 +370,12 @@ async def test_recheck_parks_only_one_task():
             assert invocations == [first, second]
             finish_second.set()
             completed = await wait_task(manager, first)
-            assert completed["bound_worker_id"] == "planner-1"
+            assert completed["bound_worker_agent_id"] == "planner-1"
+            assert completed["bound_worker_id"].startswith("worker-")
+            assert all(
+                attempt["worker_id"] == completed["bound_worker_id"]
+                for attempt in completed["attempts"]
+            )
             assert [
                 a["outcome"]
                 for a in sorted(completed["attempts"], key=lambda a: a["attempt"])

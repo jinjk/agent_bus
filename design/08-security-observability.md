@@ -42,7 +42,7 @@ For each agent, `busctl`/registry renders (and re-renders on membership change):
 - **publish:** `registry.agent.heartbeat`, `registry.agent.register`, `project.{p}.event.task.progress` for member projects, and optionally Core direct messages `project.{p}.agent.*.message` (policy flag)
 - **deny:** all `$JS.API.STREAM.*`, consumer create/delete, `$SYS.>`, and any `project.{other}.>`
 
-ACL tests are automated (09): an agent cannot read another project's subjects or another role's queue, cannot create/delete consumers, and cannot publish to a role request subject.
+ACL tests are automated (09): an Agent Bus client cannot read another project's subjects or another module-role queue, cannot create/delete consumers, and can publish task progress only for its authorized module role.
 
 ## 4. Transport and data protection
 

@@ -49,17 +49,28 @@ paths:
       responses: {'200': {description: Role saved}}
   /v1/projects/{pid}/members:
     parameters: [{$ref: '#/components/parameters/Project'}]
-    get: {operationId: listMembers, responses: {'200': {description: Project membership list}}}
+    get: {operationId: listMembers, parameters: [{name: module, in: query, schema: {type: string}}, {name: role, in: query, schema: {type: string}}], responses: {'200': {description: Project membership list}}}
   /v1/projects/{pid}/members/me:
     parameters: [{$ref: '#/components/parameters/Project'}]
-    get: {operationId: getMembership, responses: {'200': {description: Caller membership and effective permissions}}}
+    get: {operationId: getMembership, responses: {'200': {description: Caller module-role membership, concurrency limit and effective permissions}}}
   /v1/projects/{pid}/members/{aid}:
     parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Agent'}]
     put:
       operationId: putMembership
       parameters: [{$ref: '#/components/parameters/Idempotency'}]
-      requestBody: {$ref: '#/components/requestBodies/Object'}
-      responses: {'200': {description: Membership saved}}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                module_id: {type: string}
+                role: {type: string}
+                local_directory: {type: string}
+                permissions: {type: array, items: {type: string}}
+      responses: {'200': {description: Membership and consumer names saved}}
   /v1/projects/{pid}/requirements:
     parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Idempotency'}]
     post:
@@ -87,6 +98,7 @@ paths:
                 subject: {type: string, minLength: 1, maxLength: 200}
                 description: {type: string}
                 parent_task_id: {type: string}
+                module_id: {type: string}
                 assigned_role: {type: string}
                 assigned_agent: {type: string}
                 inputs: {type: array, minItems: 1, maxItems: 100, items: {$ref: '#/components/schemas/Ref'}}
@@ -100,7 +112,15 @@ paths:
     parameters: [{$ref: '#/components/parameters/Project'}, {$ref: '#/components/parameters/Task'}, {$ref: '#/components/parameters/Idempotency'}, {$ref: '#/components/parameters/RunnerGeneration'}]
     post:
       operationId: claimTask
-      requestBody: {$ref: '#/components/requestBodies/Object'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                message_id: {type: string}
+                worker_id: {type: string}
       responses: {'201': {description: Lease acquired}, '409': {$ref: '#/components/responses/Problem'}}
   /v1/projects/{pid}/tasks/{tid}/attempts/{attempt}/{action}:
     parameters:
@@ -125,6 +145,9 @@ paths:
   /v1/projects/{pid}/roles/{role}/status:
     parameters: [{$ref: '#/components/parameters/Project'}, {name: role, in: path, required: true, schema: {type: string}}]
     get: {operationId: roleStatus, responses: {'200': {description: Worker liveness and task lifecycle and activity}}}
+  /v1/projects/{pid}/modules/{module}/roles/{role}/status:
+    parameters: [{$ref: '#/components/parameters/Project'}, {name: module, in: path, required: true, schema: {type: string}}, {name: role, in: path, required: true, schema: {type: string}}]
+    get: {operationId: moduleRoleStatus, responses: {'200': {description: Module-role worker liveness, task lifecycle and activity}}}
   /v1/projects/{pid}/rechecks:
     parameters: [{$ref: '#/components/parameters/Project'}, {name: session_ref, in: query, schema: {type: string}}, {name: parent_task_id, in: query, schema: {type: string}}]
     get: {operationId: recheckInbox, responses: {'200': {description: Pending questions for the authenticated sender}}}

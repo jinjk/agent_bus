@@ -32,7 +32,7 @@ Markdown after the closing `---`. Limits: 1 MiB (configurable). The registry sto
 
 ### 1.3 Attachment rules
 
-- `child_files` paths are relative to the revision prefix, under `files/` (design §7). No absolute paths, no `..`, no backslashes, no empty or dot segments, NFC-normalized, ≤ 255 bytes per segment, case-sensitive unique.
+- `child_files` paths are relative to the document package's `{storage_id}.files/` prefix (design §7). No absolute paths, no `..`, no backslashes, no empty or dot segments, NFC-normalized, ≤ 255 bytes per segment, case-sensitive unique.
 - The manifest at publish time lists every attachment with size and sha256. The registry rejects publish if the uploaded set differs from the declared set.
 - Limits: max file count (default 100) and max size per file / per revision (project config).
 
@@ -52,6 +52,7 @@ Carried on NATS. References documents and never embeds them (design §6).
   "message_id": "MSG-…",            // UUIDv7 recommended; unique, used for dedup
   "type": "inference.request",
   "project_id": "PROJECT-001",
+  "module_id": "billing",
   "trace_id": "T1",
   "task_id": "TASK-001",
   "attempt": 1,
@@ -68,6 +69,8 @@ Carried on NATS. References documents and never embeds them (design §6).
 ```
 
 The envelope may use `from`/`to` as the design's shorthand strings in examples. The canonical wire form is the structured object above. The doc keeps parity via a documented mapping.
+
+`module_id` identifies the module for a task. It is present on new registry events; legacy default-module deliveries may omit it and are interpreted as `default`.
 
 ### 2.1 Message types (initial set, each with `events/<type>.v1.json`)
 

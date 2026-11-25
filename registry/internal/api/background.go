@@ -21,23 +21,23 @@ func (s *Server) Background(ctx context.Context) {
 			if !s.Bus.Conn.IsConnected() {
 				continue
 			}
-			rows, e := s.DB.Query(ctx, `SELECT project_id,role_id,agent_id FROM project_members`)
+			rows, e := s.DB.Query(ctx, `SELECT project_id,module_id,role_id,agent_id FROM project_members`)
 			if e != nil {
 				continue
 			}
-			type member struct{ p, r, a string }
+			type member struct{ p, m, r, a string }
 			members := []member{}
 			for rows.Next() {
 				var m member
-				if rows.Scan(&m.p, &m.r, &m.a) == nil {
+				if rows.Scan(&m.p, &m.m, &m.r, &m.a) == nil {
 					members = append(members, m)
 				}
 			}
 			rows.Close()
 			for _, m := range members {
-				k := m.p + ":" + m.r + ":" + m.a
+				k := m.p + ":" + m.m + ":" + m.r + ":" + m.a
 				if !provisioned[k] {
-					if e = s.Bus.Provision(m.p, m.r, m.a); e == nil {
+					if e = s.Bus.Provision(m.p, m.m, m.r, m.a); e == nil {
 						provisioned[k] = true
 					} else {
 						slog.Warn("consumer provisioning failed", "error", e)

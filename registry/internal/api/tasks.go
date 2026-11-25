@@ -17,7 +17,7 @@ func (s *Server) event(q *Request, typ string, task M, target M, document any, p
 	if role == "" {
 		role = "manager"
 	}
-	env := M{"protocol_version": "1.0", "message_id": id, "type": typ, "project_id": q.Project, "trace_id": task["trace_id"], "task_id": task["task_id"], "from": M{"agent_id": q.Agent, "role": role}, "to": target, "created_at": time.Now().UTC().Format(time.RFC3339Nano), "payload": payload, "attempt": num(task, "attempt_count", 0), "delegation_depth": num(task, "delegation_depth", 0), "max_attempts": num(task, "max_attempts", 3), "deadline": task["deadline"]}
+	env := M{"protocol_version": "1.0", "message_id": id, "type": typ, "project_id": q.Project, "module_id": task["module_id"], "trace_id": task["trace_id"], "task_id": task["task_id"], "from": M{"agent_id": q.Agent, "role": role}, "to": target, "created_at": time.Now().UTC().Format(time.RFC3339Nano), "payload": payload, "attempt": num(task, "attempt_count", 0), "delegation_depth": num(task, "delegation_depth", 0), "max_attempts": num(task, "max_attempts", 3), "deadline": task["deadline"]}
 	var session string
 	if n := num(task, "attempt_count", 0); n > 0 {
 		if e := q.Tx.QueryRow(q.Ctx, `SELECT COALESCE((SELECT session_ref FROM task_attempts WHERE project_id=$1 AND task_id=$2 AND attempt=$3),'')`, q.Project, task["task_id"], n).Scan(&session); e != nil {
@@ -25,10 +25,10 @@ func (s *Server) event(q *Request, typ string, task M, target M, document any, p
 		}
 	}
 	sender, recipient := text(task, "_sender_session"), text(task, "_recipient_session")
-	if q.Agent == text(task, "bound_worker_id") {
+	if q.Agent == text(task, "bound_worker_agent_id") {
 		sender = session
 	}
-	if text(target, "agent_id") != "" && text(target, "agent_id") == text(task, "bound_worker_id") {
+	if text(target, "agent_id") != "" && text(target, "agent_id") == text(task, "bound_worker_agent_id") {
 		recipient = session
 	} else if text(target, "agent_id") != "" && text(target, "agent_id") == text(task, "created_by_agent_id") {
 		recipient = text(task, "sender_session_ref")
@@ -50,7 +50,7 @@ func (s *Server) event(q *Request, typ string, task M, target M, document any, p
 	if text(target, "agent_id") != "" {
 		subject = "project." + q.Project + ".agent." + text(target, "agent_id") + ".message"
 	} else if typ == "inference.request" {
-		subject = "project." + q.Project + ".role." + text(target, "role") + ".request"
+		subject = q.Project + "." + text(task, "module_id") + "." + text(target, "role")
 	}
 	markdown := communicationMarkdown(env)
 	if description := text(task, "description"); typ == "inference.request" && description != "" {
@@ -76,7 +76,7 @@ func (s *Server) requestEvent(q *Request, t M) error {
 		target = M{"agent_id": t["assigned_agent_id"]}
 	}
 	if worker := text(t, "bound_worker_id"); worker != "" {
-		target = M{"agent_id": worker}
+		target = M{"agent_id": t["bound_worker_agent_id"]}
 	}
 	inputs := list(t, "inputs")
 	var ref any
@@ -109,29 +109,37 @@ func (s *Server) createTask(q *Request) (any, int, error) {
 		}
 	}
 	role, agent := text(q.Body, "assigned_role"), text(q.Body, "assigned_agent")
-	if role == "" && agent == "" {
-		return nil, 0, problem(422, "InvalidRequest", "assignment required")
-	}
-	var actual string
-	e := q.Tx.QueryRow(q.Ctx, `SELECT role_id FROM project_members WHERE project_id=$1 AND ($2='' OR agent_id=$2) AND ($3='' OR role_id=$3) LIMIT 1`, q.Project, agent, role).Scan(&actual)
-	if e != nil {
-		return nil, 0, problem(422, "InvalidAssignment", "target must be a project member with the requested role")
-	}
-	if role == "" {
-		role = actual
-	}
-	depth := 1
+	module := text(q.Body, "module_id")
 	parent := text(q.Body, "parent_task_id")
 	trace := text(q.Body, "trace_id")
+	depth := 1
 	if parent != "" {
-		p, e := s.loadTask(q, parent)
-		if e != nil {
-			return nil, 0, e
+		p, err := s.loadTask(q, parent)
+		if err != nil {
+			return nil, 0, err
 		}
 		if text(p, "trace_id") != trace {
 			return nil, 0, problem(422, "CrossTrace", "parent trace mismatch")
 		}
 		depth = num(p, "delegation_depth", 0) + 1
+		if module == "" {
+			module = text(p, "module_id")
+		}
+	}
+	if module == "" {
+		module = "default"
+	}
+	if role == "" && agent == "" {
+		return nil, 0, problem(422, "InvalidRequest", "assignment required")
+	}
+	var actual, actualModule string
+	e := q.Tx.QueryRow(q.Ctx, `SELECT role_id,module_id FROM project_members WHERE project_id=$1 AND ($2='' OR agent_id=$2) AND ($3='' OR role_id=$3) AND ($4='' OR module_id=$4) LIMIT 1`, q.Project, agent, role, module).Scan(&actual, &actualModule)
+	if e != nil {
+		return nil, 0, problem(422, "InvalidAssignment", "target must be a project member with the requested role")
+	}
+	module = actualModule
+	if role == "" {
+		role = actual
 	}
 	var depthLimit int
 	e = q.Tx.QueryRow(q.Ctx, `SELECT COALESCE((configuration->>'max_delegation_depth')::int,5) FROM project_details WHERE project_id=$1`, q.Project).Scan(&depthLimit)
@@ -149,7 +157,7 @@ func (s *Server) createTask(q *Request) (any, int, error) {
 	if e != nil {
 		return nil, 0, e
 	}
-	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO tasks(project_id,task_id,trace_id,parent_task_id,kind,subject,description,created_by_agent_id,assigned_role,assigned_agent_id,status,max_attempts,delegation_depth,deadline) VALUES($1,$2,$3,$4,'inference',$5,$6,$7,$8,$9,'created',$10,$11,$12)`, q.Project, tid, trace, nullable(parent), text(q.Body, "subject"), text(q.Body, "description"), q.Agent, role, nullable(agent), num(q.Body, "max_attempts", 3), depth, nullable(text(q.Body, "deadline")))
+	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO tasks(project_id,task_id,trace_id,parent_task_id,kind,subject,description,created_by_agent_id,module_id,assigned_role,assigned_agent_id,status,max_attempts,delegation_depth,deadline) VALUES($1,$2,$3,$4,'inference',$5,$6,$7,$8,$9,$10,'created',$11,$12,$13)`, q.Project, tid, trace, nullable(parent), text(q.Body, "subject"), text(q.Body, "description"), q.Agent, module, role, nullable(agent), num(q.Body, "max_attempts", 3), depth, nullable(text(q.Body, "deadline")))
 	if e != nil {
 		return nil, 0, e
 	}
@@ -233,18 +241,41 @@ func (s *Server) attempt(q *Request) (any, int, error) {
 	if text(t, "status") == "running" {
 		return nil, 0, problem(409, "LeaseConflict", "task has a live or expiring attempt")
 	}
-	if worker := text(t, "bound_worker_id"); worker != "" && worker != q.Agent {
+	if worker := text(t, "bound_worker_agent_id"); worker != "" && worker != q.Agent {
 		return nil, 0, problem(409, "SupersededDelivery", "task is bound to another worker")
 	}
 	if text(t, "status") != "pending" {
 		return nil, 0, problem(409, "LeaseConflict", "task is not pending")
 	}
+	var maxConcurrency, running int
+	if e = q.Tx.QueryRow(q.Ctx, `SELECT max_concurrency FROM agents WHERE agent_id=$1 FOR UPDATE`, q.Agent).Scan(&maxConcurrency); e != nil {
+		return nil, 0, e
+	}
+	if e = q.Tx.QueryRow(q.Ctx, `SELECT count(*) FROM task_attempts WHERE agent_id=$1 AND outcome='running'`, q.Agent).Scan(&running); e != nil {
+		return nil, 0, e
+	}
+	if running >= maxConcurrency {
+		return nil, 0, problem(409, "WorkerBusy", "agent is at configured concurrency")
+	}
 	generation, e := s.claimRunner(q)
 	if e != nil {
 		return nil, 0, e
 	}
+	workerID := text(q.Body, "worker_id")
+	if workerID == "" {
+		workerID = q.Agent
+	}
+	if !protocol.Token.MatchString(workerID) {
+		return nil, 0, problem(422, "InvalidRequest", "invalid worker_id")
+	}
+	if text(t, "bound_worker_id") == q.Agent && text(t, "bound_worker_agent_id") == q.Agent {
+		workerID = q.Agent
+	}
+	if bound := text(t, "bound_worker_id"); bound != "" && bound != workerID {
+		return nil, 0, problem(409, "SupersededDelivery", "task is bound to another worker context")
+	}
 	var busy bool
-	if e = q.Tx.QueryRow(q.Ctx, `SELECT EXISTS(SELECT 1 FROM task_attempts WHERE project_id=$1 AND agent_id=$2 AND outcome='running')`, q.Project, q.Agent).Scan(&busy); e != nil {
+	if e = q.Tx.QueryRow(q.Ctx, `SELECT EXISTS(SELECT 1 FROM task_attempts WHERE project_id=$1 AND agent_id=$2 AND worker_id=$3 AND outcome='running')`, q.Project, q.Agent, workerID).Scan(&busy); e != nil {
 		return nil, 0, e
 	}
 	if busy {
@@ -274,18 +305,19 @@ func (s *Server) attempt(q *Request) (any, int, error) {
 	if failures >= num(t, "max_attempts", 3) {
 		return nil, 0, problem(409, "AttemptsExhausted", "attempt limit reached")
 	}
-	_, e = q.Tx.Exec(q.Ctx, `UPDATE tasks SET status='running',attempt_count=$3,bound_worker_id=$4,updated_at=now() WHERE project_id=$1 AND task_id=$2`, q.Project, id, n, q.Agent)
+	_, e = q.Tx.Exec(q.Ctx, `UPDATE tasks SET status='running',attempt_count=$3,bound_worker_id=$4,bound_worker_agent_id=$5,updated_at=now() WHERE project_id=$1 AND task_id=$2`, q.Project, id, n, workerID, q.Agent)
 	if e != nil {
 		return nil, 0, e
 	}
-	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO task_attempts(project_id,task_id,attempt,agent_id,lease_expires_at,runner_generation,session_ref) VALUES($1,$2,$3,$4,LEAST(now()+make_interval(secs=>$5),COALESCE((SELECT deadline FROM tasks WHERE project_id=$1 AND task_id=$2),'infinity'::timestamptz)),$6,(SELECT session_ref FROM task_attempts WHERE project_id=$1 AND task_id=$2 ORDER BY attempt DESC LIMIT 1))`, q.Project, id, n, q.Agent, s.Config.LeaseSeconds, nullable(generation))
+	_, e = q.Tx.Exec(q.Ctx, `INSERT INTO task_attempts(project_id,task_id,attempt,agent_id,worker_id,lease_expires_at,runner_generation,session_ref) VALUES($1,$2,$3,$4,$5,LEAST(now()+make_interval(secs=>$6),COALESCE((SELECT deadline FROM tasks WHERE project_id=$1 AND task_id=$2),'infinity'::timestamptz)),$7,(SELECT session_ref FROM task_attempts WHERE project_id=$1 AND task_id=$2 ORDER BY attempt DESC LIMIT 1))`, q.Project, id, n, q.Agent, workerID, s.Config.LeaseSeconds, nullable(generation))
 	if e != nil {
 		return nil, 0, e
 	}
 	a, e := store.One(q.Ctx, q.Tx, `SELECT to_jsonb(a)-'runner_generation' FROM task_attempts a WHERE project_id=$1 AND task_id=$2 AND attempt=$3`, q.Project, id, n)
 	if e == nil {
 		t["attempt_count"] = float64(n)
-		t["bound_worker_id"] = q.Agent
+		t["bound_worker_id"] = workerID
+		t["bound_worker_agent_id"] = q.Agent
 		e = s.event(q, "task.accepted", t, M{"role": q.Role}, nil, M{"attempt": n, "agent_id": q.Agent}, nil)
 	}
 	return a, 201, e
@@ -295,7 +327,7 @@ func (s *Server) active(q *Request, t M, n int) error {
 		return problem(409, "LeaseConflict", "task is not running")
 	}
 	var ok bool
-	e := q.Tx.QueryRow(q.Ctx, `SELECT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t USING(project_id,task_id) WHERE project_id=$1 AND task_id=$2 AND attempt=$3 AND agent_id=$4 AND outcome='running' AND lease_expires_at>clock_timestamp() AND (t.deadline IS NULL OR t.deadline>clock_timestamp()) AND (a.runner_generation IS NULL OR EXISTS(SELECT 1 FROM worker_runners w WHERE w.project_id=a.project_id AND w.agent_id=a.agent_id AND w.generation=a.runner_generation AND w.generation::text=$5 AND w.expires_at>clock_timestamp())))`, q.Project, t["task_id"], n, q.Agent, q.HTTP.Header.Get(runnerHeader)).Scan(&ok)
+	e := q.Tx.QueryRow(q.Ctx, `SELECT EXISTS(SELECT 1 FROM task_attempts a JOIN tasks t USING(project_id,task_id) WHERE project_id=$1 AND task_id=$2 AND attempt=$3 AND agent_id=$4 AND worker_id=t.bound_worker_id AND outcome='running' AND lease_expires_at>clock_timestamp() AND (t.deadline IS NULL OR t.deadline>clock_timestamp()) AND (a.runner_generation IS NULL OR EXISTS(SELECT 1 FROM worker_runners w WHERE w.project_id=a.project_id AND w.agent_id=a.agent_id AND w.generation=a.runner_generation AND w.generation::text=$5 AND w.expires_at>clock_timestamp())))`, q.Project, t["task_id"], n, q.Agent, q.HTTP.Header.Get(runnerHeader)).Scan(&ok)
 	if e != nil {
 		return e
 	}

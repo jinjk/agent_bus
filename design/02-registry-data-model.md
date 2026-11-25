@@ -1,6 +1,10 @@
 # 02 — Registry Data Model (PostgreSQL)
 
-Implements design §4.1 with concrete keys, constraints and the key queries. Migrations are numbered SQL files, forward-only, each tested against an empty DB and against the previous schema with sample data.
+Implements design §4.1 with concrete keys, constraints and the key queries. Migrations are numbered SQL files, forward-only, each tested against an empty DB and against the previous schema with sample data. The current schema includes module-scoped role membership and local worker-context bindings; the initial project-role model is retained only for migration compatibility.
+
+Modules belong to a project, and each project membership has one module-role. A role-addressed task can be unbound, but its eventual worker context is an authorized local context of the bound agent. The registry enforces `max_concurrency`; retries retain both the agent and local worker-context binding. An agent session reference belongs to the task attempt, not the worker context.
+
+Role instructions remain in the registry. Initial skill files are repository templates under `templates/`; registry-managed skill references and MinIO provisioning are deferred.
 
 ## 1. Conventions
 
@@ -45,11 +49,16 @@ roles(
 
 project_members(
   project_id text references projects, agent_id text references agents,
-  role_id text not null references roles,      -- exactly one role per agent per project (D12)
+  module_id text not null, role_id text not null references roles,
   local_directory text null,                   -- path on the agent's host: the role-specific workspace; informational to the registry
   permissions jsonb not null default '[]',     -- additive overrides: task.create, doc.publish, ...
-  primary key (project_id, agent_id))
-create index on project_members (project_id, role_id);   -- members of a role
+  primary key (project_id, agent_id),
+  foreign key (project_id, module_id, role_id) references module_roles)
+
+modules(project_id, module_id, name, primary key (project_id, module_id))
+module_roles(project_id, module_id, role_id,
+  primary key (project_id, module_id, role_id))
+create index on project_members (project_id, module_id, role_id);
 
 credentials(agent_id, key_id, secret_hash, expires_at, revoked_at, ...)  -- see 08
 ```
@@ -74,7 +83,8 @@ document_revisions(
   author_agent_id text, author_role text,
   subject text not null, schema_version text not null,
   status text not null check (status in ('reserved','published','abandoned')),
-  storage_uri text not null,                          -- s3://bucket/prefix/result.md
+  storage_id text not null, storage_layout text not null,
+  storage_uri text not null,                          -- exact object key; legacy rows retain their prior URI
   checksum_sha256 text null, size_bytes bigint null,
   previous_revision text null,
   reserved_at timestamptz, reserved_until timestamptz, published_at timestamptz null,
@@ -108,8 +118,9 @@ document_staleness(
 tasks(
   project_id, task_id text, trace_id, parent_task_id text null,
   kind text check (kind in ('root','inference')),
-  subject, description, created_by_agent_id,
+  subject, description,   created_by_agent_id, module_id text not null,
   assigned_role text null, assigned_agent_id text null,   -- at least one non-null for kind=inference
+  bound_worker_id text null, bound_worker_agent_id text null,
   status text check (status in ('created','pending','running','completed','failed','cancelled')),
   priority int default 0, deadline timestamptz null,
   attempt_count int default 0, max_attempts int not null,
@@ -121,7 +132,7 @@ task_inputs(project_id, task_id, document_id, revision,     -- required inputs (
   primary key (project_id, task_id, document_id, revision))
 
 task_attempts(
-  project_id, task_id, attempt int, agent_id, started_at, lease_expires_at,
+  project_id, task_id, attempt int, agent_id, worker_id text, started_at, lease_expires_at,
   ended_at, outcome text check (outcome in ('running','succeeded','failed','timed_out','cancelled')),
   error text, primary key (project_id, task_id, attempt))
 ```

@@ -31,7 +31,7 @@ async def run() -> None:
                 )
                 if source.isError:
                     raise RuntimeError("Unable to pull task input")
-                Path("outputs/plan.md").write_text(
+                Path("plan.md").write_text(
                     f"# Stub result\n\nReviewed {ref['id']}:{ref['revision']}.\n"
                 )
                 result = await session.call_tool(

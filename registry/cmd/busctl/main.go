@@ -38,7 +38,7 @@ func issue(ctx context.Context, db *pgxpool.Pool, agent string) (string, error) 
 }
 func run() error {
 	if len(os.Args) < 2 {
-		return fmt.Errorf("usage: busctl migrate|bootstrap|seed-dev|issue-creds AGENT|revoke-creds KEY|acl PROJECT ROLE AGENT|outbox-replay EVENT")
+		return fmt.Errorf("usage: busctl migrate|bootstrap|seed-dev|issue-creds AGENT|revoke-creds KEY|acl PROJECT MODULE ROLE AGENT|outbox-replay EVENT")
 	}
 	ctx := context.Background()
 	c, e := config.Load()
@@ -87,10 +87,10 @@ func run() error {
 		_, e = db.Exec(ctx, `UPDATE credentials SET revoked_at=now() WHERE key_id=$1`, os.Args[2])
 		return e
 	case "acl":
-		if len(os.Args) != 5 {
-			return fmt.Errorf("project role agent required")
+		if len(os.Args) != 6 {
+			return fmt.Errorf("project module role agent required")
 		}
-		v, e := natsx.ACL(os.Args[2], os.Args[3], os.Args[4])
+		v, e := natsx.ACL(os.Args[2], os.Args[3], os.Args[4], os.Args[5])
 		if e != nil {
 			return e
 		}
@@ -116,12 +116,18 @@ func run() error {
 				return e
 			}
 		}
+		if _, e = db.Exec(ctx, `INSERT INTO modules(project_id,module_id,name) VALUES('PROJECT-001','default','Default') ON CONFLICT DO NOTHING`); e != nil {
+			return e
+		}
 		for _, a := range []struct{ id, role string }{{"manager-1", "manager"}, {"planner-1", "planner"}, {"planner-2", "planner"}, {"reviewer-1", "reviewer"}} {
 			_, e = db.Exec(ctx, `INSERT INTO agents(agent_id,name) VALUES($1,$1) ON CONFLICT DO NOTHING`, a.id)
 			if e != nil {
 				return e
 			}
-			_, e = db.Exec(ctx, `INSERT INTO project_members(project_id,agent_id,role_id,local_directory) VALUES('PROJECT-001',$1,$2,$3) ON CONFLICT DO NOTHING`, a.id, a.role, "/workspace/"+a.id)
+			if _, e = db.Exec(ctx, `INSERT INTO module_roles(project_id,module_id,role_id) VALUES('PROJECT-001','default',$1) ON CONFLICT DO NOTHING`, a.role); e != nil {
+				return e
+			}
+			_, e = db.Exec(ctx, `INSERT INTO project_members(project_id,agent_id,role_id,module_id,local_directory) VALUES('PROJECT-001',$1,$2,'default',$3) ON CONFLICT DO NOTHING`, a.id, a.role, "/workspace/"+a.id)
 			if e != nil {
 				return e
 			}

@@ -107,6 +107,7 @@ class EnvelopeBase(ProtocolModel):
     protocol_version: str = Field(...)
     message_id: str = Field(...)
     project_id: str = Field(...)
+    module_id: str | None = Field(None)
     trace_id: str = Field(...)
     task_id: str = Field(...)
     from_: Sender = Field(..., alias="from")

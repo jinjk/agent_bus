@@ -31,7 +31,7 @@ Stream and consumer definitions live in **one declarative file** (`deploy/nats/s
 
 ## 3. Object storage
 
-- Single bucket `projects` (override with `S3_BUCKET`). Key prefix per project: `{project_id}/documents/{doc_id}/{revision}/...` (see 06).
+- Single bucket `projects` (override with `S3_BUCKET`). Task artifact keys follow `{project_id}/{module_id}/{role_id}/{worker_id}/{task_id}/documents/{storage_id}.md` and the matching `{storage_id}.files/` attachment prefix (see 06).
 - Bucket versioning ON (protects against overwrite). A lifecycle rule aborts incomplete multipart uploads after 1 day.
 - Bootstrap creates a **registry service identity** with get/put/list on the bucket and delete only under the staging prefix. Agents get **no** direct credentials.
 - **MinIO edition check (blocking for prod, not for dev):** record which distribution is used (community server, vendor build, or another S3-compatible store). Record its maintenance and security-patch status and its licence in `deploy/README.md`. Add a CI job that runs the artifact integration tests against a second S3-compatible backend, to prove the endpoint stays swappable.

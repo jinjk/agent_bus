@@ -34,15 +34,15 @@ Errors use RFC 7807 problem+json with a stable `code` field. Mutating calls acce
 | `POST /agents`, `GET /agents/{id}` | Admin registration; read an agent and its capabilities |
 | `POST /agents/{id}/heartbeat` | HTTP heartbeat fallback (the primary path is NATS, see §6) |
 | `GET/PUT /roles/{role}` | Role definitions (admin) |
-| `PUT /projects/{pid}/members/{agent}` | Assign an agent to the project with `{role, local_directory, permissions}`. An agent has one role per project (D12); changing the role replaces the membership. This triggers NATS consumer and ACL updates. |
-| `GET /projects/{pid}/members/me` | The caller's own membership: role, role instructions and schemas, project instructions, effective permissions, `local_directory`. Used by the SDK at start-up and to render the harness role environment (07 §3.3). |
-| `GET /projects/{pid}/members?role=` | Discovery of participants and capabilities (principle 4) |
+| `PUT /projects/{pid}/members/{agent}` | Assign an agent to the project with `{module_id, role, local_directory, permissions}`. An agent has one module-role per project; changing it replaces the membership and triggers NATS consumer provisioning. |
+| `GET /projects/{pid}/members/me` | The caller's own module-role, role/project instructions, `max_concurrency`, effective permissions, durable names and `local_directory`. The SDK loads skills from repository templates initially. |
+| `GET /projects/{pid}/members?module=&role=` | Discovery of participants and capabilities (principle 4) |
 
 ### Requirements, tasks
 | Method + path | Purpose |
 |---|---|
 | `POST /projects/{pid}/requirements` | Create a trace, a root task and the reservation for the root document (D5) |
-| `POST /projects/{pid}/tasks` | Create a task: `{trace_id, parent_task_id?, assigned_role \| assigned_agent, inputs[], subject, deadline?, max_attempts?}` |
+| `POST /projects/{pid}/tasks` | Create a task: `{trace_id, parent_task_id?, module_id?, assigned_role \| assigned_agent, inputs[], subject, deadline?, max_attempts?}`. If omitted, `module_id` inherits from a parent task or defaults to `default`. |
 | `GET /projects/{pid}/tasks/{tid}` | State, attempts, result reference |
 | `POST /projects/{pid}/tasks/{tid}/attempts` | Called by a worker on receipt (`task.accepted`). Returns an attempt number and a lease. 409 if the task is already running under a live lease or is terminal. |
 | `POST .../attempts/{n}/progress` | Extends the lease (the progress ack) |
@@ -64,7 +64,7 @@ Errors use RFC 7807 problem+json with a stable `code` field. Mutating calls acce
 
 ### Planned worker-session operations (D14)
 
-Add authorized operations to request a recheck, read the sender's inbox, respond and list role status. Persist pause/reply, inbox and outbox changes in one transaction. A recheck ends the active turn without recording a failure; a valid reply queues a turn for the same worker and session without taking a slot from an executing task. The read-only status view lists workers and their tasks with liveness, task lifecycle, reported activity and update timestamps. The existing REST contract does not expose these operations yet.
+The module-role status view lists workers and their tasks with liveness, task lifecycle, reported activity and update timestamps. Rechecks return to the same bound local worker context.
 
 ### Ops
 `GET /healthz`, `GET /readyz` (DB + NATS + S3 checks), `GET /metrics`.
@@ -77,7 +77,7 @@ Matches design §8 and the Reliability section. Three phases keep S3 and Postgre
 1. Authorize (`doc.publish` in the project; the author role is the caller's role in the project).
 2. For a new document, allocate `document_id` (D1) and insert `documents`. For an existing document, lock the `documents` row, check `previous_revision == current_revision` (409 on a stale base), and allocate `revision_seq`.
 3. Insert `document_revisions(status='reserved', reserved_until=now()+TTL (default 1h))`.
-4. Return presigned PUT URLs scoped to exactly that revision prefix (06 §3).
+4. Allocate an opaque storage ID and return presigned PUT URLs scoped to its exact Markdown and attachment keys (06 §3).
 
 **Phase B — upload** (agent, directly to S3). No registry involvement. The revision is invisible, because visibility is defined by the registry's `status='published'`, not S3 presence.
 
@@ -139,7 +139,7 @@ Runs inside the publish transaction when the new revision has a `previous_revisi
 
 ## 8. Reconciler (`reconcile` module, every 5 min)
 
-- Reservations past `reserved_until` and still `reserved` → `abandoned`. Delete their S3 objects (staging/revision prefix).
+- Reservations past `reserved_until` and still `reserved` → `abandoned`. Delete their S3 objects (staging keys and the reserved storage ID's object keys).
 - Orphan scan: list S3 keys under `documents/` that have no `document_revisions` row (or an `abandoned` one) older than a grace period → delete, and report the count in a metric.
 - Interrupted publication: a revision with `status='published'` but missing objects (should be impossible) → raise an alert, never repair automatically.
 - Outbox `dead` rows surfaced via metric and an admin endpoint for manual replay.

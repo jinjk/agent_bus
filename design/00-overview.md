@@ -1,6 +1,6 @@
 # Implementation Plan — Overview
 
-Source: [agent-message-bus-design.md](../agent-message-bus-design.md) (baseline v0.2).
+Source: [agent-message-bus-design.md](agent-message-bus-design.md) (baseline v0.2).
 This plan turns the design into buildable work. Each component has its own file.
 
 See [implementation status](status.md) for what is runnable and [change plans](../doc/changes/README.md) for upcoming work.
@@ -35,9 +35,12 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 | D9 | Stale policy | The registry flags dependents and notifies owners. It never auto-regenerates or re-points references. Staleness is cleared by the owner publishing a new revision that cites the newer source, or by an explicit `dismiss`. |
 | D10 | Auth model | Per-agent API credential for the registry (bearer token). Per-agent NATS credentials with subject ACLs generated from memberships. Agents never hold S3 keys; they use short-lived presigned URLs issued by the registry. |
 | D11 | Language split | The registry is Go. The SDK is Python first (reference), then Go, then Java. JSON Schema is the language-neutral source of truth. |
-| D12 | Roles, workers and runners | An agent holds exactly one role per project (`project_members` is unique on project and agent). A worker is the role instance backed by that membership; its runner serves that one membership, with one role consumer, one direct consumer and one local directory. A participant needing several roles in a project registers one agent ID per role. |
-| D13 | Agent harness integration | Harnesses (Copilot, Claude Code, Codex) are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions are rendered statically into the local directory; each new task gets its own conversation (07 §3). |
-| D14 | Worker sessions and rechecks (planned) | A bound task retains its worker and its own session. One task executes at a time per worker; a recheck parks that session and releases the slot. A reply is routed by task ID and queues resumption. A replacement runner for the same worker can recover recorded history. Role status lists each worker and its tasks. See the [design](../agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned). |
+| D12 | Roles, workers and runners | An agent holds exactly one module-role per project (`project_members` is unique on project and agent). The authorized client hosts local worker contexts for that membership up to `max_concurrency`; each context is bound to at most one executing task. A participant needing several roles in a project registers one agent ID per role. |
+| D13 | Agent harness integration | Harnesses (Copilot, Claude Code, Codex) are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions and configured skills are made available to the harness; each new task gets its own conversation (07 §3). |
+| D14 | Worker sessions and rechecks | A bound task retains its worker and its own session. One task executes at a time per worker; a recheck parks that session and releases the slot. A reply is routed by task ID and queues resumption. A replacement runner for the same worker can recover recorded history. Role status lists each worker and its tasks. See the [design](agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned) and [implemented scope](status.md). |
+| D15 | Module hierarchy | `project.module.role.worker.task <--> agent session`. A module groups roles for one area of work within a project. Each membership has one module-role; task and artifact records retain the module. See [target terminology](agent-message-bus-design.md#target-terminology). |
+| D16 | Role skills and task workspace | Repository `templates/` supplies role skills initially, with module-role and role-specific overrides. The SDK creates `{workspace}/{task_id}/doc` and `input`; exact Markdown revisions are copied to read-only `input/`. MinIO remains immutable artifact storage, not the live workspace. Skill provisioning/versioning in MinIO is deferred. |
+| D17 | Module-role queue dispatch | The durable work subject is `{project_id}.{module_id}.{role_id}`. It omits worker and task tokens. The authorized Agent Bus client dispatches to local worker contexts under `max_concurrency`, while the registry binds retries to the same context. Legacy project-role deliveries remain consumable for the default module during migration. |
 
 ## 2. Repository layout
 
@@ -89,7 +92,7 @@ M0 Contracts ──► M1 Infra ──► M2 Registry core ──► M3 Publish 
 
 ## 4. Cross-cutting rules (apply to every component)
 
-1. **Immutability.** There is no UPDATE or DELETE path for a published `document_revisions` row or S3 revision prefix. Enforce this with DB triggers and by never granting overwrite credentials.
+1. **Immutability.** There is no UPDATE or DELETE path for a published `document_revisions` row or its S3 objects. Enforce this with DB triggers and by never granting overwrite credentials.
 2. **Exact references.** Every cross-document reference is `{id, revision}`. No "latest" resolution anywhere except an explicit, separately named `current` lookup endpoint.
 3. **Publish only after durable registration.** Ack the JetStream message only after the registry transaction commits.
 4. **Idempotency everywhere.** Every mutating API call accepts an `Idempotency-Key`. Every consumer dedups on `message_id`.

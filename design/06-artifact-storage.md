@@ -5,13 +5,16 @@ Shared artifact plane (design §7). Standard S3 API only. No MinIO-specific call
 ## 1. Object layout
 
 ```text
-s3://{bucket}/{project_id}/documents/{doc_id}/{revision}/result.md
-s3://{bucket}/{project_id}/documents/{doc_id}/{revision}/files/{relative path}
+s3://{bucket}/{project_id}/{module_id}/{role_id}/{worker_id}/{task_id}/documents/{storage_id}.md
+s3://{bucket}/{project_id}/{module_id}/{role_id}/{worker_id}/{task_id}/documents/{storage_id}.files/{relative path}
 ```
 
-- One self-contained prefix per immutable revision. `child_files` paths are relative to the revision prefix and sit under `files/`.
-- The registry's `storage_uri` is the exact key of `result.md`. Keys are built **only** by the registry from validated IDs, never from client-provided paths. Attachment paths are normalized by the 04 §1.3 rules.
+- Task-produced artifacts follow the target project/module/role/worker/task hierarchy. The IDs are illustrative of their entity types; the pattern is not a requirement to use those literal names.
+- Each immutable revision gets a unique, opaque hash-shaped `storage_id` allocated by the registry at reservation time. It is an object identifier, not a content hash; content checksums remain separate integrity metadata. Protocol attachment paths retain their `files/` prefix; the registry removes that prefix when mapping them under `{storage_id}.files/`.
+- The database maps each logical document ID and revision to its `storage_id` and object keys. The Markdown front matter continues to carry the schema-defined ID and revision. Referencing an existing document from another task does not copy it.
+- The registry's `storage_uri` is the exact key of the `{storage_id}.md` object. Keys are built **only** by the registry from validated IDs and the generated storage ID, never from client-provided paths. Attachment paths are normalized by the 04 §1.3 rules.
 - The bucket name and endpoint come from config. URIs stored in the DB use the logical form and are resolved against the configured endpoint, so migrating storage is a config change plus a copy.
+- Store only bus-shared documents and attachments in MinIO, not native agent session data or private memory. Keep any opaque agent session reference in registry metadata.
 
 ## 2. `s3x` abstraction (registry) and storage client (SDK)
 

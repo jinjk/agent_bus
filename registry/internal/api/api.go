@@ -111,6 +111,7 @@ func (s *Server) Router() http.Handler {
 	add("POST", "/projects/{pid}/runner", "task.execute", s.runner)
 	add("POST", "/projects/{pid}/runner/release", "task.execute", s.releaseRunner)
 	add("GET", "/projects/{pid}/roles/{role}/status", "doc.read", s.roleStatus)
+	add("GET", "/projects/{pid}/modules/{module}/roles/{role}/status", "doc.read", s.roleStatus)
 	add("GET", "/projects/{pid}/rechecks", "", s.recheckInbox)
 	add("POST", "/projects/{pid}/tasks/{tid}/rechecks/{mid}/reply", "", s.replyRecheck)
 	add("GET", "/projects/{pid}/tasks/{tid}/history", "doc.read", s.taskHistory)
@@ -190,7 +191,7 @@ func (s *Server) wrap(permission string, h Handler) http.HandlerFunc {
 				return
 			}
 			if !q.Admin {
-				q.Member, e = store.One(ctx, tx, `SELECT to_jsonb(m)||jsonb_build_object('role',m.role_id,'role_instructions',r.instructions,'project_instructions',d.instructions,'configuration',d.configuration,'effective_permissions',r.permissions||m.permissions) FROM project_members m JOIN roles r USING(role_id) JOIN project_details d USING(project_id) WHERE m.project_id=$1 AND m.agent_id=$2`, q.Project, q.Agent)
+				q.Member, e = store.One(ctx, tx, `SELECT to_jsonb(m)||jsonb_build_object('role',m.role_id,'max_concurrency',a.max_concurrency,'role_instructions',r.instructions,'project_instructions',d.instructions,'configuration',d.configuration,'effective_permissions',r.permissions||m.permissions) FROM project_members m JOIN roles r USING(role_id) JOIN agents a USING(agent_id) JOIN project_details d USING(project_id) WHERE m.project_id=$1 AND m.agent_id=$2`, q.Project, q.Agent)
 				if e != nil {
 					fail(w, problem(404, "NotFound", "project not found"))
 					return
