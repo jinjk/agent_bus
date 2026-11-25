@@ -7,4 +7,4 @@ Each change plan should state its status, scope, implementation steps, and accep
 ## Planned changes
 
 - Implement module-role queues, client-managed worker dispatch, role skills, task-local `doc/` and `input/` workspaces, and task-scoped MinIO artifact keys. See the [module-role and task workspace plan](module-role-task-workspaces.md).
-- Follow-up: add a real harness adapter and automatic wake-up of idle agent sessions. See the [completed core change](../done/worker-sessions-and-rechecks.md) for context.
+- Add [OpenCode as the first real harness adapter](opencode-harness-adapter.md). Automatic wake-up of idle native sessions is deferred; see the [completed worker-session and recheck core](../done/worker-sessions-and-rechecks.md).

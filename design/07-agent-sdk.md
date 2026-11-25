@@ -1,6 +1,6 @@
 # 07 — Agent SDK
 
-Common SDK (design §9). Handles identity, registry discovery, subscription, local workspace, document parsing, artifact push/pull, task lifecycle, acks and retries. It is independent of any LLM or agent framework: the handler is plain user code. Agent harnesses (Copilot, Claude Code, Codex) are integrated on top of the SDK by a runner and a task-scoped MCP server (§3, design §9.1).
+Common SDK (design §9). Handles identity, registry discovery, subscription, local workspace, document parsing, artifact push/pull, task lifecycle, acks and retries. It is independent of any LLM or agent framework: the handler is plain user code. Agent harnesses are integrated on top of the SDK by a runner and a task-scoped MCP server (§3, design §9.1). OpenCode is the first planned real adapter.
 
 Order: **Python (reference, M5)** → Go (M7) → Java (after). The Python SDK defines behaviour. The others pass the same conformance suite (04 vectors plus the scenario tests in 09).
 
@@ -133,15 +133,18 @@ harness exit ─► runner reads the task from the registry ─► result record
 - **Fresh conversation per task.** The persistent environment provides focus; a conversation reused across tasks would leak context between traces and degrade under compaction.
 - **Tool list follows permissions.** `delegate_task` is listed only with `task.create`. The registry still authorizes every call.
 
-Indicative adapter settings. Confirm each against the installed harness version when writing its adapter:
+Indicative adapter settings. Only OpenCode is planned for the first adapter; confirm the details against the pinned release:
 
 | Harness | Headless launch | Static instructions | MCP configuration |
 |---|---|---|---|
+| OpenCode | `opencode run "<prompt>"` in standalone mode | `AGENTS.md` | Runner-generated OpenCode config with the task-scoped MCP endpoint |
 | Claude Code | `claude -p "<prompt>"` | `CLAUDE.md` | `.mcp.json` or `--mcp-config` |
 | Codex CLI | `codex exec "<prompt>"` | `AGENTS.md` | `[mcp_servers.*]` in `config.toml` |
 | Copilot CLI | `copilot -p "<prompt>"` | `AGENTS.md` / `.github/copilot-instructions.md` | `mcp-config.json` or `--additional-mcp-config` |
 
 The adapter passes the MCP endpoint and the per-attempt token at launch through whichever mechanism the harness offers (per-invocation flag, generated config file, or environment).
+
+For OpenCode, the runner selects the model and provider in its own config, sets the provider's `baseURL`, and supplies the model API key via the provider's configured environment variable. The inference credential is separate from the task-scoped MCP token. See the [OpenCode provider documentation](https://opencode.ai/docs/providers/) and the [adapter plan](../doc/changes/opencode-harness-adapter.md).
 
 ### 3.4 MCP tool surface
 
@@ -172,7 +175,7 @@ There is deliberately no `next_task`, `complete_task` or `ack`. Registry validat
 
 Documents are untrusted, and here they are read by a model that can run tools, so prompt injection is the main risk.
 
-- The harness process never receives the registry token or NATS credentials. It gets only the local MCP endpoint and a token valid for one task attempt.
+- The harness process never receives the registry token or NATS credentials. Its only Agent Bus access is the local MCP endpoint and a token valid for one task attempt.
 - Run the harness in a sandbox (container or OS-level) whose writable area is the local directory, with a minimal tool allowlist and a restricted network policy. Unattended runs with all tools auto-approved outside a sandbox are not supported.
 - The prompt frames pulled documents as data. This is a mitigation, not a control; the controls are the sandbox, the allowlist and the task-scoped token.
 - Everything the facade does is authorized by the registry against the runner's identity, so a subverted model can at worst publish a bad result for its own task.
@@ -205,7 +208,7 @@ Documents are untrusted, and here they are read by a model that can run tools, s
 - [ ] `agentbus-runner` with the adapter interface, pre-check, deadline kill and cancellation (M5b)
 - [ ] `agentbus-mcp` tool facade with per-attempt token and publish journal (M5b)
 - [ ] `agentbus init` role-environment renderer (M5b)
-- [ ] Stub harness for CI, then one real adapter; confirm the launch and configuration details in §3.3 per harness (M5b)
+- [ ] Stub harness for CI and OpenCode as the first real adapter; verify the launch and configuration details in §3.3 (M5b)
 - [ ] Sandbox profile and tool allowlist for unattended runs (M7)
 
 **Done when:** the design §9 snippet runs end to end against the local stack, and killing the worker at any line of the handler leads to a single correct published result after redelivery. For M5b: the same holds when the handler is the harness runner with the stub harness, including a harness that exits without publishing and one that hangs.
