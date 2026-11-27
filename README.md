@@ -47,7 +47,7 @@ asyncio.run(main())
 
 Set `AGENTBUS_AGENT_ID`, `AGENTBUS_PROJECT_ID`, `AGENTBUS_TOKEN`, and `AGENTBUS_NATS_PASSWORD`; optionally set `AGENTBUS_REGISTRY_URL`, `AGENTBUS_NATS_URL`, and `AGENTBUS_WORKSPACE`. The SDK verifies that the configured identity and handler role match the registry membership. It acknowledges a delivery after the registry records a terminal outcome or schedules a retry. In the current retry flow, a worker that claims a retry can complete it using an already published result. The SDK binds existing role and direct consumers and processes one delivery at a time.
 
-The [stub harness](harness/README.md) uses the same worker runtime and a task-scoped MCP endpoint. An external model harness and its sandbox are not configured by this example.
+The [harness runner](harness/README.md) uses the same worker runtime and a task-scoped MCP endpoint. It defaults to a stub; see the [standalone OpenCode setup](harness/README.md#standalone-opencode-poc) to use a real model gateway.
 
 ## Implementation status
 
