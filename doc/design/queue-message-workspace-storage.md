@@ -7,7 +7,7 @@ Working notes for four areas of the design:
 3. [Local workspace](#3-local-workspace) for an agent, role, and task
 4. [Remote layout](#4-remote-minio-layout) in MinIO
 
-Each section describes what the code does today, where it differs from the design documents, and the open items to discuss. "Today" means the code at commit `6c68153`, read on 2026-12-01. Record outcomes in the [decision log](#decision-log); once a decision is made, update the [component designs](../design/00-overview.md) and the [change plan](changes/module-role-task-workspaces.md).
+Each section describes what the code does today, where it differs from the design documents, and the open items to discuss. "Today" means the code at commit `6c68153`, read on 2026-12-01. Record outcomes in the [decision log](#decision-log); once a decision is made, update the [component designs](00-overview.md) and the [change plan](../tasks/changes/module-role-task-workspaces.md).
 
 ## One task through all four areas
 
@@ -42,10 +42,10 @@ The IDs below are illustrative. `manager-1` publishes requirement `M1:R1` and cr
 `{n}` is the length of the value that follows, which keeps names unambiguous (for example `role-11-PROJECT-001-7-default-7-planner-`). The demo project `PROJECT-001` keeps its older direct and legacy names (`agent-PROJECT-001-planner-1`, `role-PROJECT-001-planner`).
 
 - **Worker and task are never in the subject.** The subject names a module role. The task ID is in the envelope, and the worker is chosen locally.
-- **One rule picks the subject.** In `event()` in [tasks.go](../registry/internal/api/tasks.go): a target with an `agent_id` goes to that agent's direct subject; otherwise an `inference.request` goes to the module-role subject; anything else goes to the event subject.
+- **One rule picks the subject.** In `event()` in [tasks.go](../../registry/internal/api/tasks.go): a target with an `agent_id` goes to that agent's direct subject; otherwise an `inference.request` goes to the module-role subject; anything else goes to the event subject.
 - **The registry is the only publisher.** Every message is written to `messages` and `outbox` in the same transaction as the state change. The relay publishes with `Nats-Msg-Id` set to the message ID and keeps order per subject.
-- **Consumers are provisioned by the registry**, about once a second for new memberships, in `Provision()` in [nats.go](../registry/internal/natsx/nats.go). Settings: explicit ack, `ack_wait` 60 s, `max_deliver` 5, `max_ack_pending` 64. Clients only bind; they cannot create or delete consumers.
-- **Worker selection is local.** The SDK derives `max_concurrency` stable worker IDs, `worker-` plus 24 hex characters of `sha256("{project}/{agent}/{slot}")`. It picks a free one and sends it as `worker_id` when claiming (`POST …/tasks/{id}/attempts`). The registry records `bound_worker_id` and `bound_worker_agent_id` on the task. See `Worker.run()` and `_process()` in [worker.py](../sdk/python/agentbus/worker.py).
+- **Consumers are provisioned by the registry**, about once a second for new memberships, in `Provision()` in [nats.go](../../registry/internal/natsx/nats.go). Settings: explicit ack, `ack_wait` 60 s, `max_deliver` 5, `max_ack_pending` 64. Clients only bind; they cannot create or delete consumers.
+- **Worker selection is local.** The SDK derives `max_concurrency` stable worker IDs, `worker-` plus 24 hex characters of `sha256("{project}/{agent}/{slot}")`. It picks a free one and sends it as `worker_id` when claiming (`POST …/tasks/{id}/attempts`). The registry records `bound_worker_id` and `bound_worker_agent_id` on the task. See `Worker.run()` and `_process()` in [worker.py](../../sdk/python/agentbus/worker.py).
 - **A bound task stays with its agent.** Once claimed, every later `inference.request` for that task (retry after failure or lease expiry, resume after a recheck reply) is addressed to the bound agent and published on its direct subject.
 - **The legacy subject is drain-only.** The registry no longer publishes to it.
 - **Heartbeats use REST.** Nothing publishes or subscribes to `registry.agent.heartbeat`, although agent ACLs allow publishing it.
@@ -54,11 +54,11 @@ The IDs below are illustrative. `manager-1` publishes requirement `M1:R1` and cr
 
 | Topic | Design document | Code |
 |---|---|---|
-| Retry after a crash | [09 F1](../design/09-poc-and-testing.md) and the [README](../README.md) say another worker can claim a retry | Only the bound agent receives it |
-| Resume delivery | [05 §4](../design/05-messaging-nats.md) describes the shared module-role consumer delivering resumed work | Delivered on the bound agent's `DIRECT` consumer |
-| Redelivery backoff | [05 §3](../design/05-messaging-nats.md): `backoff=[5s,30s,2m,5m]` | No consumer backoff; the SDK naks with a 2 s delay and the registry delays the outbox row |
-| Mis-addressed request | [05 §4](../design/05-messaging-nats.md): terminate and send `task.failed` | Terminated only |
-| Event consumers | [05 §3](../design/05-messaging-nats.md): `evt-…` durables on request | Not implemented; the SDK reads only `TASKS` and `DIRECT` |
+| Retry after a crash | [09 F1](09-poc-and-testing.md) and the [README](../../README.md) say another worker can claim a retry | Only the bound agent receives it |
+| Resume delivery | [05 §4](05-messaging-nats.md) describes the shared module-role consumer delivering resumed work | Delivered on the bound agent's `DIRECT` consumer |
+| Redelivery backoff | [05 §3](05-messaging-nats.md): `backoff=[5s,30s,2m,5m]` | No consumer backoff; the SDK naks with a 2 s delay and the registry delays the outbox row |
+| Mis-addressed request | [05 §4](05-messaging-nats.md): terminate and send `task.failed` | Terminated only |
+| Event consumers | [05 §3](05-messaging-nats.md): `evt-…` durables on request | Not implemented; the SDK reads only `TASKS` and `DIRECT` |
 | Obsolete consumers | Deleted after drain | Never deleted |
 
 ### Open items: subjects
@@ -82,7 +82,7 @@ The IDs below are illustrative. `manager-1` publishes requirement `M1:R1` and cr
 
 ### How it works now
 
-Every message is one JSON envelope, validated against [envelope.v1.json](../schemas/envelope.v1.json) when emitted and when received, and limited to 64 KiB. A first delivery of `TASK-2` looks like this:
+Every message is one JSON envelope, validated against [envelope.v1.json](../../schemas/envelope.v1.json) when emitted and when received, and limited to 64 KiB. A first delivery of `TASK-2` looks like this:
 
 ```json
 {
@@ -117,7 +117,7 @@ Every message is one JSON envelope, validated against [envelope.v1.json](../sche
 | `document` | For a request, the first input only. All inputs are in `payload.input_refs`. |
 | `attempt` | The number of attempts started before this delivery: 0 for the first. The claim is rejected if this delivery is no longer the current one. |
 | `in_reply_to` | Omitted on requests. Completions, failures, and recheck questions name the request delivery they answer; a recheck reply names the question. |
-| `payload` | Type-specific, one schema per type in [schemas/events/](../schemas/events). |
+| `payload` | Type-specific, one schema per type in [schemas/events/](../../schemas/events). |
 
 The envelope is a notification, not the task record. The SDK uses `type`, `project_id`, `module_id`, `to`, `task_id`, and `message_id`, then reads the subject, description, inputs, and deadline from `GET …/tasks/{id}`. The task description is never on the wire. The only NATS header is `Nats-Msg-Id`.
 
@@ -140,10 +140,10 @@ The registry also stores each envelope in `messages` with a Markdown rendering. 
 
 | Topic | Design document | Code |
 |---|---|---|
-| `attempt` on the first request | [04 §2](../design/04-protocol-schemas.md) example shows `1` | `0` |
+| `attempt` on the first request | [04 §2](04-protocol-schemas.md) example shows `1` | `0` |
 | `to` on broadcast events | Recipient | The sender's own role, because the schema requires `to` |
 | `agent.register`, `agent.heartbeat` | Listed as message types | Not in the envelope schema; heartbeat is REST |
-| Correlation headers | [08 §6](../design/08-security-observability.md): `Trace-Id`, `Message-Id` | Only `Nats-Msg-Id` |
+| Correlation headers | [08 §6](08-security-observability.md): `Trace-Id`, `Message-Id` | Only `Nats-Msg-Id` |
 | Invalid or mis-addressed message | Terminate and send `task.failed` | Terminated only |
 
 ### Open items: messages
@@ -166,21 +166,21 @@ The registry also stores each envelope in `messages` with a Markdown rendering. 
 ```
 
 - **One root per membership, then one directory per task.** An agent has one module role per project, so the root is in effect the role's directory. There is no project, module, role, or worker level in the path.
-- **Inputs are written before the handler runs**, in `TaskContext.prepare()` in [worker.py](../sdk/python/agentbus/worker.py). Each task input becomes `input/{document_id}-{revision}.md`, front matter included. An existing file with different bytes fails the attempt permanently.
+- **Inputs are written before the handler runs**, in `TaskContext.prepare()` in [worker.py](../../sdk/python/agentbus/worker.py). Each task input becomes `input/{document_id}-{revision}.md`, front matter included. An existing file with different bytes fails the attempt permanently.
 - **Inputs are refreshed on every attempt.** An input added by a recheck reply appears when the task resumes.
 - **Only the Markdown entry document is materialized.** Attachments are downloaded on request with `Document.fetch_file()`.
 - **Nothing is uploaded automatically.** Only content passed to `publish_result` leaves the workspace.
 - **Nothing is cleaned up.** Task directories remain after success and failure.
 - **Skills are loaded once at worker start** and are not written into the workspace. The SDK reads every `*.md` in `templates/roles/default/`, then `templates/roles/{role}/`, then `templates/modules/{module}/roles/{role}/`, and concatenates them in that order. The harness receives them through the `get_task` tool and the generated OpenCode instructions.
-- **Harness view.** The [runner](../harness/agentbus_harness/runner.py) starts the harness in `doc/`. Its `pull_document` tool accepts only the task's inputs and returns `../input/{id}-{revision}.md`. Its `publish_result` tool reads one Markdown file from `doc/`, up to 1 MiB. OpenCode gets a temporary home directory outside the workspace.
+- **Harness view.** The [runner](../../harness/agentbus_harness/runner.py) starts the harness in `doc/`. Its `pull_document` tool accepts only the task's inputs and returns `../input/{id}-{revision}.md`. Its `publish_result` tool reads one Markdown file from `doc/`, up to 1 MiB. OpenCode gets a temporary home directory outside the workspace.
 
 ### Where code and design documents differ
 
 | Topic | Design document | Code |
 |---|---|---|
-| Skill resolution | "Module-role and role-specific files override the default skill" | All three levels are concatenated, default first. [templates/README.md](../templates/README.md) lists the reverse order. No `templates/modules/` directory exists yet. |
-| Clean-up | [07 §2.6](../design/07-agent-sdk.md): keep on failure, delete on success, configurable | None |
-| Publish journal | [07 §3.5](../design/07-agent-sdk.md): `{task_id}/doc/published.json` | Not written; the registry's task result decides "first publish wins" |
+| Skill resolution | "Module-role and role-specific files override the default skill" | All three levels are concatenated, default first. [templates/README.md](../../templates/README.md) lists the reverse order. No `templates/modules/` directory exists yet. |
+| Clean-up | [07 §2.6](07-agent-sdk.md): keep on failure, delete on success, configurable | None |
+| Publish journal | [07 §3.5](07-agent-sdk.md): `{task_id}/doc/published.json` | Not written; the registry's task result decides "first publish wins" |
 | Harness `publish_result` | `files`, `history`, `output_key` parameters | `subject`, `content_path`, `recipients` only, so a harness cannot publish attachments |
 | `agentbus init` | Renders the role environment into the local directory | Not implemented; only `agentbus-runner` exists |
 | Download cache | Cache by checksum | None |
@@ -216,7 +216,7 @@ s3://projects/                                  # one bucket (S3_BUCKET)
                             └── task-breakdown.json   # declared as files/task-breakdown.json
 ```
 
-Key patterns, built in `taskScopedKey()` in [documents.go](../registry/internal/api/documents.go):
+Key patterns, built in `taskScopedKey()` in [documents.go](../../registry/internal/api/documents.go):
 
 ```text
 {project_id}/{module_id}/{role_id}/{worker_id}/{task_id}/documents/{storage_id}.md
@@ -237,11 +237,11 @@ Key patterns, built in `taskScopedKey()` in [documents.go](../registry/internal/
 
 | Topic | Design document | Code |
 |---|---|---|
-| Communication history | [Design §4.4](../design/agent-message-bus-design.md): Markdown in the shared artifact store | `messages.markdown` in PostgreSQL |
-| Orphan objects | [03 §8](../design/03-registry-service.md): reconciler deletes abandoned and orphan objects | Reservations are marked `abandoned`; objects are not deleted |
-| Verification | [06 §4](../design/06-artifact-storage.md): `HEAD` with stored checksum, streaming as fallback | Always streams the object |
+| Communication history | [Design §4.4](agent-message-bus-design.md): Markdown in the shared artifact store | `messages.markdown` in PostgreSQL |
+| Orphan objects | [03 §8](03-registry-service.md): reconciler deletes abandoned and orphan objects | Reservations are marked `abandoned`; objects are not deleted |
+| Verification | [06 §4](06-artifact-storage.md): `HEAD` with stored checksum, streaming as fallback | Always streams the object |
 | Large files | Multipart above 64 MiB | No multipart; 64 MiB per object, about 127 MiB per publish in the SDK |
-| Staging prefix | [01 §3](../design/01-infrastructure.md): delete only under a staging prefix | No staging prefix; uploads go straight to the final key |
+| Staging prefix | [01 §3](01-infrastructure.md): delete only under a staging prefix | No staging prefix; uploads go straight to the final key |
 
 ### Open items: storage
 

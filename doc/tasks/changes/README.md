@@ -2,7 +2,7 @@
 
 Discuss proposed changes in chat. Update the [component design documents](../../design/00-overview.md) when design decisions are made, and record each planned change here in its own Markdown file with a descriptive name.
 
-Each change plan should state its status, scope, implementation steps, and acceptance criteria. Link to the relevant design and component plans rather than duplicating them. Move completed change plans to [../done/](../done/) and use the [changelog](../../CHANGELOG.md) to record what actually changed.
+Each change plan should state its status, scope, implementation steps, and acceptance criteria. Link to the relevant design and component plans rather than duplicating them. Move completed change plans to [../done/](../done/) and use the [changelog](../../../CHANGELOG.md) to record what actually changed.
 
 ## Planned changes
 

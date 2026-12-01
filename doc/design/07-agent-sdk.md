@@ -144,7 +144,7 @@ Indicative adapter settings. Only OpenCode is planned for the first adapter; con
 
 The adapter passes the MCP endpoint and the per-attempt token at launch through whichever mechanism the harness offers (per-invocation flag, generated config file, or environment).
 
-For OpenCode, the runner selects the model and provider in its own config, sets the provider's `baseURL`, and supplies the model API key via the provider's configured environment variable. The inference credential is separate from the task-scoped MCP token. See the [OpenCode provider documentation](https://opencode.ai/docs/providers/) and the [adapter plan](../doc/changes/opencode-harness-adapter.md).
+For OpenCode, the runner selects the model and provider in its own config, sets the provider's `baseURL`, and supplies the model API key via the provider's configured environment variable. The inference credential is separate from the task-scoped MCP token. See the [OpenCode provider documentation](https://opencode.ai/docs/providers/) and the [adapter plan](../tasks/changes/opencode-harness-adapter.md).
 
 ### 3.4 MCP tool surface
 

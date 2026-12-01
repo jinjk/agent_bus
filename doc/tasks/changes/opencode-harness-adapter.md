@@ -18,7 +18,7 @@ Use the [OpenCode native CLI](https://opencode.ai/docs/) as the first real harne
 - An exit without a result or a timeout follows the existing failure path. Redelivery after a recorded publication does not relaunch the harness or publish a duplicate.
 - The OpenCode process receives no registry or NATS credentials, and the model API key is absent from command-line arguments and generated config files.
 
-See the [runner setup and smoke-test instructions](../../harness/README.md#standalone-opencode-poc).
+See the [runner setup and smoke-test instructions](../../../harness/README.md#standalone-opencode-poc).
 
 ## Live verification
 

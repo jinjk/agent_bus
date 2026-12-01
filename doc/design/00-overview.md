@@ -3,7 +3,7 @@
 Source: [agent-message-bus-design.md](agent-message-bus-design.md) (baseline v0.2).
 This plan turns the design into buildable work. Each component has its own file.
 
-See [implementation status](status.md) for what is runnable and [change plans](../doc/changes/README.md) for upcoming work.
+See [implementation status](status.md) for what is runnable and [change plans](../tasks/changes/README.md) for upcoming work.
 
 | File | Component |
 |---|---|
@@ -36,7 +36,7 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 | D10 | Auth model | Per-agent API credential for the registry (bearer token). Per-agent NATS credentials with subject ACLs generated from memberships. Agents never hold S3 keys; they use short-lived presigned URLs issued by the registry. |
 | D11 | Language split | The registry is Go. The SDK is Python first (reference), then Go, then Java. JSON Schema is the language-neutral source of truth. |
 | D12 | Roles, workers and runners | An agent holds exactly one module-role per project (`project_members` is unique on project and agent). The authorized client hosts local worker contexts for that membership up to `max_concurrency`; each context is bound to at most one executing task. A participant needing several roles in a project registers one agent ID per role. |
-| D13 | Agent harness integration | [OpenCode is the first planned real adapter](../doc/changes/opencode-harness-adapter.md). Harnesses are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions and configured skills are made available to the harness; each new task gets its own conversation (07 §3). |
+| D13 | Agent harness integration | [OpenCode is the first planned real adapter](../tasks/changes/opencode-harness-adapter.md). Harnesses are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions and configured skills are made available to the harness; each new task gets its own conversation (07 §3). |
 | D14 | Worker sessions and rechecks | A bound task retains its worker and its own session. One task executes at a time per worker; a recheck parks that session and releases the slot. A reply is routed by task ID and queues resumption. A replacement runner for the same worker can recover recorded history. Role status lists each worker and its tasks. See the [design](agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned) and [implemented scope](status.md). |
 | D15 | Module hierarchy | `project.module.role.worker.task <--> agent session`. A module groups roles for one area of work within a project. Each membership has one module-role; task and artifact records retain the module. See [target terminology](agent-message-bus-design.md#target-terminology). |
 | D16 | Role skills and task workspace | Repository `templates/` supplies role skills initially, with module-role and role-specific overrides. The SDK creates `{workspace}/{task_id}/doc` and `input`; exact Markdown revisions are copied to read-only `input/`. MinIO remains immutable artifact storage, not the live workspace. Skill provisioning/versioning in MinIO is deferred. |
@@ -46,8 +46,11 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 
 ```text
 agent_bus/
-├── agent-message-bus-design.md
-├── design/
+├── doc/
+│   ├── design/              # architecture, component designs, implementation status
+│   └── tasks/
+│       ├── changes/         # active change plans
+│       └── done/            # completed change plans
 ├── deploy/                  # docker-compose, nats.conf, minio bootstrap, .env.example
 ├── schemas/                 # JSON Schema 2020-12 + conformance vectors (shared by all languages)
 │   ├── document.frontmatter.v1.json
