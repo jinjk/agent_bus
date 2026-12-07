@@ -2,48 +2,32 @@ package api
 
 import "testing"
 
-func TestTaskScopedKeyUsesOpaqueStorageID(t *testing.T) {
-	const storageID = "0123456789abcdef0123456789abcdef"
-	main, err := taskScopedKey("proj1", "billing", "planner", "worker-1", "TASK-1", storageID, "result.md")
+func TestTaskMdFileKeyUsesReadableNamesAndSeq(t *testing.T) {
+	const taskID = "task-55555555-5555-4555-8555-555555555555"
+	parentDir, fileName, objectKey, err := taskMdFileKey("billing-platform", "invoicing", "planner", taskID, 1000000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "proj1/billing/planner/worker-1/TASK-1/documents/" + storageID + ".md"; main != want {
-		t.Fatalf("main object key = %q, want %q", main, want)
+	if want := "billing-platform/invoicing/planner/" + taskID; parentDir != want {
+		t.Fatalf("parentDir = %q, want %q", parentDir, want)
 	}
-	attachment, err := taskScopedKey("proj1", "billing", "planner", "worker-1", "TASK-1", storageID, "files/plan.md")
-	if err != nil {
-		t.Fatal(err)
+	if want := taskID + "_1000000.md"; fileName != want {
+		t.Fatalf("fileName = %q, want %q", fileName, want)
 	}
-	if want := "proj1/billing/planner/worker-1/TASK-1/documents/" + storageID + ".files/plan.md"; attachment != want {
-		t.Fatalf("attachment key = %q, want %q", attachment, want)
+	if want := "billing-platform/invoicing/planner/" + taskID + "/" + taskID + "_1000000.md"; objectKey != want {
+		t.Fatalf("objectKey = %q, want %q", objectKey, want)
 	}
 }
 
-func TestRevisionKeyPreservesLegacyReadsAndTaskScopedPaths(t *testing.T) {
-	legacy := M{
-		"storage_layout": "legacy",
-		"project_id":     "proj1",
-		"document_id":    "M1",
-		"revision":       "R1",
+func TestTaskMdFileKeyRejectsInvalidInputs(t *testing.T) {
+	const taskID = "task-55555555-5555-4555-8555-555555555555"
+	if _, _, _, err := taskMdFileKey("billing-platform", "invoicing", "planner", taskID, 999999); err == nil {
+		t.Fatal("expected seq < 1000000 to fail")
 	}
-	got, err := revisionKey("bucket", legacy, "result.md")
-	if err != nil {
-		t.Fatal(err)
+	if _, _, _, err := taskMdFileKey("billing-platform", "invoicing", "planner", "TASK-1", 1000000); err == nil {
+		t.Fatal("expected legacy TASK-1 to fail")
 	}
-	if want := "proj1/documents/M1/R1/result.md"; got != want {
-		t.Fatalf("legacy key = %q, want %q", got, want)
-	}
-
-	taskScoped := M{
-		"storage_layout": "task-scoped",
-		"storage_uri":    "s3://bucket/proj1/billing/planner/worker-1/TASK-1/documents/0123456789abcdef0123456789abcdef.md",
-	}
-	got, err = revisionKey("bucket", taskScoped, "files/plan.md")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if want := "proj1/billing/planner/worker-1/TASK-1/documents/0123456789abcdef0123456789abcdef.files/plan.md"; got != want {
-		t.Fatalf("task-scoped key = %q, want %q", got, want)
+	if _, _, _, err := taskMdFileKey("../escape", "invoicing", "planner", taskID, 1000000); err == nil {
+		t.Fatal("expected path traversal segment to fail")
 	}
 }

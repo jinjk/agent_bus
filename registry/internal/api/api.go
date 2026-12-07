@@ -93,6 +93,7 @@ func (s *Server) Router() http.Handler {
 	add("GET", "/projects/{pid}", "doc.read", s.project)
 	add("PATCH", "/projects/{pid}", "project.admin", s.patchProject)
 	add("GET", "/projects/{pid}/directory", "doc.read", s.directory)
+	add("POST", "/projects/{pid}/modules", "project.admin", s.createModule)
 	add("POST", "/agents", "admin", s.createAgent)
 	add("GET", "/agents/{aid}", "", s.agent)
 	add("POST", "/agents/{aid}/heartbeat", "", s.heartbeat)
@@ -101,13 +102,18 @@ func (s *Server) Router() http.Handler {
 	add("PUT", "/projects/{pid}/members/{aid}", "project.admin", s.putMember)
 	add("GET", "/projects/{pid}/members/me", "doc.read", s.me)
 	add("GET", "/projects/{pid}/members", "doc.read", s.members)
-	add("POST", "/projects/{pid}/requirements", "task.create", s.requirement)
 	add("POST", "/projects/{pid}/tasks", "task.create", s.createTask)
 	add("GET", "/projects/{pid}/tasks/{tid}", "doc.read", s.task)
 	add("POST", "/projects/{pid}/tasks/{tid}/attempts", "task.execute", s.attempt)
 	for _, action := range []string{"progress", "complete", "fail", "recheck", "session"} {
 		add("POST", "/projects/{pid}/tasks/{tid}/attempts/{attempt}/"+action, "task.execute", s.attemptAction)
 	}
+	add("POST", "/projects/{pid}/tasks/{tid}/messages", "task.execute", s.postTaskMessage)
+	add("POST", "/projects/{pid}/tasks/{tid}/files/next-seq", "doc.publish", s.nextFileSeq)
+	add("POST", "/projects/{pid}/tasks/{tid}/files/reserve", "doc.publish", s.reserveTaskMdFile)
+	add("POST", "/projects/{pid}/tasks/{tid}/files/{file_name}/uploads", "doc.publish", s.uploadTaskMdFile)
+	add("POST", "/projects/{pid}/tasks/{tid}/files/{file_name}/publish", "doc.publish", s.publishTaskMdFile)
+	add("GET", "/projects/{pid}/tasks/{tid}/files/{file_name}", "doc.read", s.getTaskMdFile)
 	add("POST", "/projects/{pid}/runner", "task.execute", s.runner)
 	add("POST", "/projects/{pid}/runner/release", "task.execute", s.releaseRunner)
 	add("GET", "/projects/{pid}/roles/{role}/status", "doc.read", s.roleStatus)
@@ -116,15 +122,6 @@ func (s *Server) Router() http.Handler {
 	add("POST", "/projects/{pid}/tasks/{tid}/rechecks/{mid}/reply", "", s.replyRecheck)
 	add("GET", "/projects/{pid}/tasks/{tid}/history", "doc.read", s.taskHistory)
 	add("POST", "/projects/{pid}/tasks/{tid}/cancel", "task.cancel", s.cancel)
-	add("POST", "/projects/{pid}/documents/reserve", "doc.publish", s.reserve)
-	add("POST", "/projects/{pid}/documents/{did}/revisions/{rev}/uploads", "doc.publish", s.uploads)
-	add("POST", "/projects/{pid}/documents/{did}/revisions/{rev}/publish", "doc.publish", s.publish)
-	add("GET", "/projects/{pid}/documents/{did}/revisions/{rev}", "doc.read", s.document)
-	add("GET", "/projects/{pid}/documents/{did}/current", "doc.read", s.current)
-	add("GET", "/projects/{pid}/documents/{did}/revisions", "doc.read", s.revisions)
-	add("GET", "/projects/{pid}/documents/{did}/revisions/{rev}/lineage", "doc.read", s.lineage)
-	add("GET", "/projects/{pid}/staleness", "doc.read", s.stale)
-	add("POST", "/projects/{pid}/staleness/dismiss", "doc.publish", s.dismiss)
 	return r
 }
 func respond(w http.ResponseWriter, status int, v any) {
@@ -186,7 +183,7 @@ func (s *Server) wrap(permission string, h Handler) http.HandlerFunc {
 			}
 		}
 		if q.Project != "" {
-			if !protocol.Project.MatchString(q.Project) {
+			if !protocol.ProjectID.MatchString(q.Project) {
 				fail(w, problem(404, "NotFound", "project not found"))
 				return
 			}

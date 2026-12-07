@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import mimetypes
 import os
 import uuid
 from collections.abc import Awaitable, Callable
@@ -12,16 +11,8 @@ from typing import Any
 
 import httpx
 
-from .models_generated import DocumentMetadata, EventEnvelope
-from .protocol import (
-    MAX_ENTRY,
-    contained,
-    parse_document,
-    render_document,
-    validate_path,
-)
-
-Ref = dict[str, str]
+from .models_generated import AgentMsg, TaskMdFields
+from .protocol import MAX_ENTRY, parse_document, render_document
 
 
 class RegistryError(Exception):
@@ -61,32 +52,11 @@ class Config:
 
 @dataclass
 class Document:
-    metadata: DocumentMetadata
+    file_name: str
+    parent_dir: str
+    metadata: TaskMdFields
     body: str
-    attachments: list[dict[str, Any]]
-    agent: Agent
     raw: bytes = b""
-
-    @property
-    def ref(self) -> Ref:
-        return {key: self.metadata[key] for key in ("id", "revision")}
-
-    async def fetch_file(self, path: str, directory: Path) -> Path:
-        dest = contained(directory, path)
-        attachment = next(
-            (item for item in self.attachments if item["path"] == path), None
-        )
-        if attachment is None:
-            raise FileNotFoundError(path)
-        data = await self.agent.download(
-            attachment["download_url"],
-            attachment["sha256"],
-            attachment["size"],
-            64 << 20,
-        )
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_bytes(data)
-        return dest
 
 
 class Agent:
@@ -101,7 +71,7 @@ class Agent:
         self.artifacts = httpx.AsyncClient(timeout=65, trust_env=False)
         self.handler = None
         self.handler_role = None
-        self.events: dict[str, Callable[[EventEnvelope], Awaitable[None]]] = {}
+        self.events: dict[str, Callable[[AgentMsg], Awaitable[None]]] = {}
         self._runner_generation: str | None = None
 
     async def __aenter__(self) -> Agent:
@@ -151,31 +121,10 @@ class Agent:
     async def membership(self) -> dict:
         return await self.request("GET", self.prefix + "/members/me")
 
-    async def role_status(self, role: str, module_id: str = "default") -> dict:
+    async def role_status(self, role_id: str, module_id: str) -> dict:
         return await self.request(
-            "GET", f"{self.prefix}/modules/{module_id}/roles/{role}/status"
+            "GET", f"{self.prefix}/modules/{module_id}/roles/{role_id}/status"
         )
-
-    async def recheck_inbox(self) -> dict:
-        return await self.request("GET", f"{self.prefix}/rechecks")
-
-    async def reply_recheck(
-        self,
-        task_id: str,
-        message_id: str,
-        answer: str,
-        *,
-        input_ref: Ref | None = None,
-    ) -> dict:
-        body: dict[str, Any] = {"answer": answer}
-        if input_ref is not None:
-            body["input"] = input_ref
-        return await self.request(
-            "POST", f"{self.prefix}/tasks/{task_id}/rechecks/{message_id}/reply", body
-        )
-
-    def revision_path(self, ref: Ref) -> str:
-        return self.prefix + f"/documents/{ref['id']}/revisions/{ref['revision']}"
 
     async def download(self, url: str, checksum: str, size: int, limit: int) -> bytes:
         if size < 0 or size > limit:
@@ -192,171 +141,128 @@ class Agent:
             raise RegistryError(422, "ChecksumMismatch")
         return bytes(data)
 
-    async def get_document(self, ref: Ref) -> Document:
-        info = await self.request("GET", self.revision_path(ref))
+    async def get_task_md_file(self, task_id: str, file_name: str) -> Document:
+        info = await self.request(
+            "GET", f"{self.prefix}/tasks/{task_id}/files/{file_name}"
+        )
         entry = await self.download(
             info["download_url"], info["checksum_sha256"], info["size_bytes"], MAX_ENTRY
         )
         metadata, body = parse_document(entry)
-        return Document(metadata, body.decode(), info["attachments"], self, entry)
+        return Document(
+            file_name=file_name,
+            parent_dir=info["parent_dir"],
+            metadata=metadata,
+            body=body.decode("utf-8"),
+            raw=entry,
+        )
 
-    async def publish(
+    async def publish_task_md_file(
         self,
-        reservation: dict,
+        task_id: str,
         *,
+        trace_id: str,
+        from_endpoint: dict[str, str],
+        to_endpoint: dict[str, str],
         subject: str,
         content: str | bytes,
-        history: list[Ref],
-        recipients: list[str] | None = None,
-        files: dict[str, Path] | None = None,
+        history: list[dict[str, Any]] | None = None,
         key: str | None = None,
-    ) -> Ref:
+    ) -> dict[str, Any]:
         stable_key = key or uuid.uuid4().hex
         front = {
-            name: reservation[name]
-            for name in ("id", "revision", "trace_id", "task_id", "project_id", "from")
+            "trace_id": trace_id,
+            "project_id": self.config.project_id,
+            "from": from_endpoint,
+            "to": to_endpoint,
+            "subject": subject,
+            "history": history or [],
         }
-        if reservation.get("previous_revision"):
-            front["previous_revision"] = reservation["previous_revision"]
-        manifest, contents = [], {}
-        for path, source in (files or {}).items():
-            validate_path(path)
-            with source.open("rb") as handle:
-                data = handle.read((64 << 20) + 1)
-            if (
-                len(data) > 64 << 20
-                or sum(map(len, contents.values())) + len(data) > 127 << 20
-            ):
-                raise RegistryError(422, "InvalidSize")
-            contents[path] = data
-            manifest.append(
-                {
-                    "path": path,
-                    "size": len(data),
-                    "sha256": hashlib.sha256(data).hexdigest(),
-                    "content_type": mimetypes.guess_type(path)[0]
-                    or "application/octet-stream",
-                }
-            )
-        front.update(
-            schema_version="1.0",
-            subject=subject,
-            to=recipients or [],
-            history=history,
-            child_files=manifest.copy(),
-        )
         entry = render_document(front, content)
-        contents["result.md"] = entry
-        manifest.append(
-            {
-                "path": "result.md",
-                "size": len(entry),
-                "sha256": hashlib.sha256(entry).hexdigest(),
-                "content_type": "text/markdown; charset=utf-8",
-            }
-        )
-        route = self.revision_path(front)
-        uploads = await self.request(
+        size = len(entry)
+        sha = hashlib.sha256(entry).hexdigest()
+        reservation = await self.request(
             "POST",
-            route + "/uploads",
-            {"objects": manifest},
-            key=stable_key + ":uploads",
+            f"{self.prefix}/tasks/{task_id}/files/reserve",
+            {"size": size, "sha256": sha},
+            key=stable_key + ":reserve",
         )
-        for path, data in contents.items():
-            upload = uploads["uploads"][path]
-            for retry in range(3):
-                try:
-                    response = await self.artifacts.put(
-                        upload["url"], content=data, headers=upload["headers"]
-                    )
-                except httpx.TransportError:
-                    if retry == 2:
-                        raise RegistryError(503, "UploadUnavailable") from None
-                else:
-                    if response.is_success or response.status_code == 412:
-                        break
-                    if response.status_code < 500 or retry == 2:
-                        raise RegistryError(response.status_code, "UploadFailed", path)
-                await asyncio.sleep(0.2 * (2**retry))
-        published = await self.request(
+        file_name = reservation["file_name"]
+        upload = reservation.get("upload_url")
+        if upload is None:
+            uploads = await self.request(
+                "POST",
+                f"{self.prefix}/tasks/{task_id}/files/{file_name}/uploads",
+                {"size": size, "sha256": sha, "content_type": "text/markdown; charset=utf-8"},
+                key=stable_key + ":uploads",
+            )
+            upload = uploads["upload_url"]
+        for retry in range(3):
+            try:
+                response = await self.artifacts.put(
+                    upload["url"], content=entry, headers=upload["headers"]
+                )
+            except httpx.TransportError:
+                if retry == 2:
+                    raise RegistryError(503, "UploadUnavailable") from None
+            else:
+                if response.is_success or response.status_code == 412:
+                    break
+                if response.status_code < 500 or retry == 2:
+                    raise RegistryError(response.status_code, "UploadFailed", file_name)
+            await asyncio.sleep(0.2 * (2**retry))
+        return await self.request(
             "POST",
-            route + "/publish",
-            {"frontmatter": front, "objects": manifest},
+            f"{self.prefix}/tasks/{task_id}/files/{file_name}/publish",
+            {"size": size, "sha256": sha, "content_type": "text/markdown; charset=utf-8"},
             key=stable_key + ":publish",
         )
-        return {name: published[name] for name in ("id", "revision")}
 
-    async def create_requirement(
-        self, subject: str, content: str, *, key: str | None = None
-    ) -> Document:
-        stable_key = key or uuid.uuid4().hex
-        reservation = await self.request(
-            "POST",
-            self.prefix + "/requirements",
-            {"subject": subject},
-            key=stable_key + ":reserve",
+    async def send_task_message(
+        self, task_id: str, msg: dict[str, Any] | AgentMsg, *, key: str | None = None
+    ) -> dict[str, Any]:
+        payload = (
+            msg.model_dump(by_alias=True, exclude_none=True)
+            if isinstance(msg, AgentMsg)
+            else msg
         )
-        ref = await self.publish(
-            reservation, subject=subject, content=content, history=[], key=stable_key
+        return await self.request(
+            "POST", f"{self.prefix}/tasks/{task_id}/messages", payload, key=key
         )
-        return await self.get_document(ref)
 
-    async def revise(
+    async def close_task(
         self,
-        ref: Ref,
-        content: str,
+        task_id: str,
         *,
-        subject: str | None = None,
-        task_id: str | None = None,
-        history: list[Ref] | None = None,
+        trace_id: str,
+        from_endpoint: dict[str, str],
+        to_endpoint: dict[str, str],
+        content: str = "Task completed",
         key: str | None = None,
-    ) -> Ref:
-        old = await self.get_document(ref)
-        stable_key = key or uuid.uuid4().hex
-        reservation = await self.request(
-            "POST",
-            self.prefix + "/documents/reserve",
+    ) -> dict[str, Any]:
+        return await self.send_task_message(
+            task_id,
             {
-                "document_id": ref["id"],
-                "previous_revision": ref["revision"],
-                "trace_id": old.metadata["trace_id"],
-                "task_id": task_id or old.metadata["task_id"],
+                "id": str(uuid.uuid4()),
+                "task_id": task_id,
+                "trace_id": trace_id,
+                "reply_to": f"t-{task_id}",
+                "from": from_endpoint,
+                "to": to_endpoint,
+                "content": content,
+                "action": "close",
             },
-            key=stable_key + ":reserve",
-        )
-        return await self.publish(
-            reservation,
-            subject=subject or old.metadata["subject"],
-            content=content,
-            history=old.metadata["history"] if history is None else history,
-            recipients=old.metadata["to"],
-            key=stable_key,
+            key=key,
         )
 
-    async def delegate(self, **spec: Any) -> dict:
+    async def create_task(self, **spec: Any) -> dict[str, Any]:
         return await self.request("POST", self.prefix + "/tasks", spec)
 
-    async def lineage(self, ref: Ref, direction: str = "up") -> list[dict]:
-        if direction not in ("up", "down"):
-            raise ValueError("direction must be up or down")
-        return (
-            await self.request(
-                "GET", self.revision_path(ref) + "/lineage?direction=" + direction
-            )
-        )["items"]
-
-    def task(self, role: str):
+    def task(self, role_id: str):
         def register(handler):
             if self.handler is not None:
                 raise ValueError("a worker can bind only one task handler")
-            self.handler, self.handler_role = handler, role
-            return handler
-
-        return register
-
-    def on(self, event_type: str):
-        def register(handler):
-            self.events[event_type] = handler
+            self.handler, self.handler_role = handler, role_id
             return handler
 
         return register

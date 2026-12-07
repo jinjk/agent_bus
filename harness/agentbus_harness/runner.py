@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 import uvicorn
 from agentbus import Agent, Config, PermanentError, RegistryError, TaskContext
-from agentbus.protocol import MAX_ENTRY, validate_path
+from agentbus.protocol import MAX_ENTRY, validate_path_segment
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from starlette.responses import Response
@@ -29,7 +29,11 @@ Launch = Callable[[str, str], tuple[list[str], dict[str, str]]]
 
 
 def workspace_file(base: Path, relative: str) -> Path:
-    validate_path("files/" + relative)
+    parts = relative.split("/")
+    if not parts or any(not p for p in parts):
+        raise ToolError("Invalid workspace path")
+    for part in parts:
+        validate_path_segment(part)
     base = base.resolve()
     path = (base / relative).resolve()
     if not path.is_relative_to(base):

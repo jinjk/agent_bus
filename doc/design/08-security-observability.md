@@ -36,13 +36,13 @@ Rules (all tested):
 
 ## 3. NATS ACLs (generated from memberships)
 
-For each agent, `busctl`/registry renders (and re-renders on membership change):
+For each worker, `busctl`/registry renders (and re-renders on membership change):
 
-- **subscribe:** `_INBOX.>`, the `$JS.API.CONSUMER.MSG.NEXT` / `$JS.ACK` subjects for its own pre-provisioned durables only, and `$JS.API.CONSUMER.INFO` for those consumers
-- **publish:** `registry.agent.heartbeat`, `registry.agent.register`, `project.{p}.event.task.progress` for member projects, and optionally Core direct messages `project.{p}.agent.*.message` (policy flag)
-- **deny:** all `$JS.API.STREAM.*`, consumer create/delete, `$SYS.>`, and any `project.{other}.>`
+- **subscribe:** `_INBOX.>`, its `role_message_queue` (`c-<project_id>.<module_id>.<role_id>`), and active `task_message_queue` subjects (`t-<task_id>`) for tasks it handles or created
+- **publish:** `registry.agent.heartbeat`, `registry.agent.register`, `c-<project_id>.<module_id>.<role_id>` (when delegating), and `t-<task_id>` (replies via `reply_to` and close messages)
+- **deny:** all `$JS.API.STREAM.*`, `$SYS.>`, and any `c-<other_project_id>.>`
 
-ACL tests are automated (09): an Agent Bus client cannot read another project's subjects or another module-role queue, cannot create/delete consumers, and can publish task progress only for its authorized module role.
+ACL tests are automated (09): a worker cannot read another project's `c-<other_project_id>.>` subjects or another module-role queue.
 
 ## 4. Transport and data protection
 

@@ -7,9 +7,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nats-io/nats.go"
 	"os"
 	"time"
+
+	"github.com/nats-io/nats.go"
+)
+
+const (
+	RoleQueuesStream = "ROLE_QUEUES"
+	TaskQueuesStream = "TASK_QUEUES"
 )
 
 type Bus struct {
@@ -29,6 +35,7 @@ func New(c config.Config) (*Bus, error) {
 	js, e := conn.JetStream()
 	return &Bus{conn, js}, e
 }
+
 func (b *Bus) Bootstrap(path string) error {
 	raw, e := os.ReadFile(path)
 	if e != nil {
@@ -50,58 +57,85 @@ func (b *Bus) Bootstrap(path string) error {
 	}
 	return nil
 }
-func (b *Bus) Provision(p, module, role, agent string) error {
-	if !protocol.Project.MatchString(p) || !protocol.Token.MatchString(module) || !protocol.Token.MatchString(role) || !protocol.Token.MatchString(agent) {
-		return fmt.Errorf("invalid subject token")
-	}
-	roleConsumer, directConsumer := ConsumerNames(p, module, role, agent)
-	consumers := []struct{ stream, name, filter string }{
-		{"TASKS", roleConsumer, ModuleRoleSubject(p, module, role)},
-		{"DIRECT", directConsumer, "project." + p + ".agent." + agent + ".message"},
-	}
-	if module == "default" {
-		consumers = append(consumers, struct{ stream, name, filter string }{
-			"TASKS", LegacyRoleConsumerName(p, role), "project." + p + ".role." + role + ".request",
-		})
-	}
-	for _, v := range consumers {
-		_, e := b.JS.AddConsumer(v.stream, &nats.ConsumerConfig{Durable: v.name, FilterSubject: v.filter, AckPolicy: nats.AckExplicitPolicy, AckWait: 60 * time.Second, MaxDeliver: 5, MaxAckPending: 64, DeliverPolicy: nats.DeliverAllPolicy})
-		if e != nil {
-			return e
-		}
-	}
-	return nil
-}
 
-func ModuleRoleSubject(project, module, role string) string {
-	if !protocol.Project.MatchString(project) || !protocol.Token.MatchString(module) || !protocol.Token.MatchString(role) {
+// RoleQueueSubject returns c-<project_id>.<module_id>.<role_id>, or "" if any ID is invalid.
+func RoleQueueSubject(projectID, moduleID, roleID string) string {
+	if !protocol.ProjectID.MatchString(projectID) || !protocol.ModuleID.MatchString(moduleID) || !protocol.RoleID.MatchString(roleID) {
 		return ""
 	}
-	return project + "." + module + "." + role
+	return "c-" + projectID + "." + moduleID + "." + roleID
 }
 
-func ConsumerNames(project, module, role, agent string) (string, string) {
-	roleConsumer := "role-" + consumerPart(project) + consumerPart(module) + consumerPart(role)
-	return roleConsumer, DirectConsumerName(project, agent)
-}
-
-func consumerPart(value string) string {
-	return fmt.Sprintf("%d-%s-", len(value), value)
-}
-
-func DirectConsumerName(project, agent string) string {
-	if project == "PROJECT-001" {
-		return "agent-" + project + "-" + agent
+// TaskQueueSubject returns t-<task_id>, or "" if taskID is invalid.
+func TaskQueueSubject(taskID string) string {
+	if !protocol.TaskID.MatchString(taskID) {
+		return ""
 	}
-	return "agent-" + consumerPart(project) + consumerPart(agent)
+	return "t-" + taskID
 }
 
-func LegacyRoleConsumerName(project, role string) string {
-	if project == "PROJECT-001" {
-		return "role-" + project + "-" + role
-	}
-	return "role-" + consumerPart(project) + consumerPart(role)
+func RoleConsumerName(projectID, moduleID, roleID string) string {
+	return "role-" + projectID + "-" + moduleID + "-" + roleID
 }
+
+func TaskConsumerName(taskID string) string {
+	return "task-" + taskID
+}
+
+func (b *Bus) ProvisionRoleQueue(projectID, moduleID, roleID string) error {
+	subject := RoleQueueSubject(projectID, moduleID, roleID)
+	if subject == "" {
+		return fmt.Errorf("invalid role queue identifiers")
+	}
+	_, err := b.JS.AddConsumer(RoleQueuesStream, &nats.ConsumerConfig{
+		Durable:       RoleConsumerName(projectID, moduleID, roleID),
+		FilterSubject: subject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       60 * time.Second,
+		MaxDeliver:    5,
+		MaxAckPending: 64,
+		DeliverPolicy: nats.DeliverAllPolicy,
+	})
+	return err
+}
+
+func (b *Bus) Provision(projectID, moduleID, roleID, workerID string) error {
+	if !protocol.WorkerID.MatchString(workerID) {
+		return fmt.Errorf("invalid worker_id")
+	}
+	return b.ProvisionRoleQueue(projectID, moduleID, roleID)
+}
+
+func (b *Bus) ProvisionTaskQueue(taskID string) error {
+	subject := TaskQueueSubject(taskID)
+	if subject == "" {
+		return fmt.Errorf("invalid task_id")
+	}
+	_, err := b.JS.AddConsumer(TaskQueuesStream, &nats.ConsumerConfig{
+		Durable:       TaskConsumerName(taskID),
+		FilterSubject: subject,
+		AckPolicy:     nats.AckExplicitPolicy,
+		AckWait:       60 * time.Second,
+		MaxDeliver:    5,
+		MaxAckPending: 64,
+		DeliverPolicy: nats.DeliverAllPolicy,
+	})
+	return err
+}
+
+// CloseTaskQueue releases the runtime consumer for t-<task_id> after task completion.
+// Persisted messages and task_md_file objects are retained in PostgreSQL and MinIO.
+func (b *Bus) CloseTaskQueue(taskID string) error {
+	if !protocol.TaskID.MatchString(taskID) {
+		return fmt.Errorf("invalid task_id")
+	}
+	err := b.JS.DeleteConsumer(TaskQueuesStream, TaskConsumerName(taskID))
+	if errors.Is(err, nats.ErrConsumerNotFound) {
+		return nil
+	}
+	return err
+}
+
 func (b *Bus) Publish(ctx context.Context, subject, id string, payload []byte) error {
 	m := nats.NewMsg(subject)
 	m.Data = payload
@@ -110,19 +144,29 @@ func (b *Bus) Publish(ctx context.Context, subject, id string, payload []byte) e
 	return e
 }
 
-// ACL is intended for the dev NATS user config; new memberships require a server reload.
-func ACL(p, module, role, agent string) (map[string]any, error) {
-	if !protocol.Project.MatchString(p) || !protocol.Token.MatchString(module) || !protocol.Token.MatchString(role) || !protocol.Token.MatchString(agent) {
+// ACL renders dev NATS permissions for a worker participating in a project module-role.
+func ACL(projectID, moduleID, roleID, workerID string) (map[string]any, error) {
+	roleSubject := RoleQueueSubject(projectID, moduleID, roleID)
+	if roleSubject == "" || !protocol.WorkerID.MatchString(workerID) {
 		return nil, fmt.Errorf("invalid subject token")
 	}
-	pub := []string{"registry.agent.heartbeat"}
-	roleConsumer, directConsumer := ConsumerNames(p, module, role, agent)
-	for _, v := range []struct{ s, n string }{{"TASKS", roleConsumer}, {"DIRECT", directConsumer}} {
-		pub = append(pub, "$JS.API.CONSUMER.MSG.NEXT."+v.s+"."+v.n, "$JS.API.CONSUMER.INFO."+v.s+"."+v.n, "$JS.ACK."+v.s+"."+v.n+".>")
+	roleConsumer := RoleConsumerName(projectID, moduleID, roleID)
+	pub := []string{
+		"registry.agent.heartbeat",
+		"registry.agent.register",
+		roleSubject,
+		"t-*",
+		"$JS.API.CONSUMER.MSG.NEXT." + RoleQueuesStream + "." + roleConsumer,
+		"$JS.API.CONSUMER.INFO." + RoleQueuesStream + "." + roleConsumer,
+		"$JS.ACK." + RoleQueuesStream + "." + roleConsumer + ".>",
+		"$JS.API.CONSUMER.CREATE." + TaskQueuesStream + ".>",
+		"$JS.API.CONSUMER.DELETE." + TaskQueuesStream + ".>",
+		"$JS.API.CONSUMER.MSG.NEXT." + TaskQueuesStream + ".>",
+		"$JS.API.CONSUMER.INFO." + TaskQueuesStream + ".>",
+		"$JS.ACK." + TaskQueuesStream + ".>",
 	}
-	if module == "default" {
-		legacy := LegacyRoleConsumerName(p, role)
-		pub = append(pub, "$JS.API.CONSUMER.MSG.NEXT.TASKS."+legacy, "$JS.API.CONSUMER.INFO.TASKS."+legacy, "$JS.ACK.TASKS."+legacy+".>")
-	}
-	return map[string]any{"publish": map[string]any{"allow": pub}, "subscribe": map[string]any{"allow": []string{"_INBOX.>"}}}, nil
+	return map[string]any{
+		"publish":   map[string]any{"allow": pub},
+		"subscribe": map[string]any{"allow": []string{"_INBOX.>", roleSubject, "t-*"}},
+	}, nil
 }

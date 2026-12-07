@@ -53,9 +53,9 @@ Errors use RFC 7807 problem+json with a stable `code` field. Mutating calls acce
 ### Documents
 | Method + path | Purpose |
 |---|---|
-| `POST /projects/{pid}/documents/reserve` | `{doc_type, document_id? (revision of an existing doc), previous_revision?, trace_id, task_id?}` → `{id, revision, upload: {entry_url, attachment_url_template, expires}, reservation_ttl}` |
-| `POST /projects/{pid}/documents/{id}/revisions/{rev}/publish` | `{manifest}`: full front matter, entry checksum, and attachments with sizes and checksums. The publish transaction is in §3. |
-| `GET /projects/{pid}/documents/{id}/revisions/{rev}` | Metadata plus `download_url` (presigned GET) for the entry and attachment URLs. Never resolves "latest". |
+| `POST /projects/{pid}/documents/reserve` | `{doc_type, document_id? (revision of an existing doc), previous_revision?, trace_id, task_id?}` → `{id, revision, upload: {entry_url, expires}, reservation_ttl}` |
+| `POST /projects/{pid}/documents/{id}/revisions/{rev}/publish` | `{manifest}`: full front matter and entry checksum. The publish transaction is in §3. |
+| `GET /projects/{pid}/documents/{id}/revisions/{rev}` | Metadata plus `download_url` (presigned GET) for the entry document. Never resolves "latest". |
 | `GET /projects/{pid}/documents/{id}/current` | Explicit current published revision |
 | `GET /projects/{pid}/documents/{id}/revisions` | Revision history with `previous_revision` links |
 | `GET /projects/{pid}/documents/{id}/revisions/{rev}/lineage?direction=up\|down&depth=` | Ancestors (`up`) or dependents (`down`) |
@@ -75,24 +75,20 @@ Matches design §8 and the Reliability section. Three phases keep S3 and Postgre
 
 **Phase A — reserve** (`documents/reserve`), one DB transaction:
 1. Authorize (`doc.publish` in the project; the author role is the caller's role in the project).
-2. For a new document, allocate `document_id` (D1) and insert `documents`. For an existing document, lock the `documents` row, check `previous_revision == current_revision` (409 on a stale base), and allocate `revision_seq`.
-3. Insert `document_revisions(status='reserved', reserved_until=now()+TTL (default 1h))`.
-4. Allocate an opaque storage ID and return presigned PUT URLs scoped to its exact Markdown and attachment keys (06 §3).
+2. Allocate the next `<seq_number>` for the task (starting at `1000000`) from the sequence service so the filename is `<task_id>_<seq_number>.md`.
+3. Insert the reserved `task_md_file` metadata row (`reserved_until = now() + TTL (default 1h)`).
+4. Return a presigned PUT URL scoped to `s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (06 §3).
 
-**Phase B — upload** (agent, directly to S3). No registry involvement. The revision is invisible, because visibility is defined by the registry's `status='published'`, not S3 presence.
+**Phase B — upload** (agent, directly to S3). No registry involvement. The document is invisible until committed in Phase C.
 
-**Phase C — publish** (`.../publish`), keyed by `Idempotency-Key = request_id`, or `{request_id}:{output_key}` when a task publishes more than one document (07 §3.5):
-1. Parse and validate the manifest against `document.frontmatter.v1.json` (04). Check the front-matter fields against the reservation: id, revision, project, trace, task, and `from` == authenticated agent/role.
-2. Validate `history`: every ref exists and is `published`, in the same project (and trace, per D8). Run the cycle check.
-3. Verify the S3 objects: HEAD the entry and each `child_files` entry. Compare size and SHA-256 (via the stored checksum header, or by streaming the object if the backend lacks checksum support). Any mismatch → 422 and the reservation stays open for retry.
-4. **Single DB transaction:**
-   - mark the revision `published` (set checksum, size, `published_at`), set `documents.current_revision`
-   - insert `document_dependencies` and `document_attachments`
-   - run stale propagation (§5) → `document_staleness` rows and `inference.dependency.changed` outbox events
-   - if `task_id` is given: record the result on the task (it stays `running`; completion is a separate call)
-   - insert `result.published` outbox event, plus the `messages` audit row
-   - release any tasks whose `task_inputs` are now all published (`created → pending`) and add their `inference.request` outbox events
-5. Respond `201` with the final reference. A repeated request with the same idempotency key returns the stored response (same `published_at`).
+**Phase C — publish** (`.../publish`), keyed by `Idempotency-Key`:
+1. Parse and validate `fields_in_md_file` (`trace_id`, `project_id`, `from`, `to`, `subject`, `history`, `content`) against the `task_md_file` schema (04 §1).
+2. Verify the S3 object: HEAD the object, compare size and SHA-256 (via the stored checksum header, or by streaming if the backend lacks checksum support). Any mismatch → 422 and the reservation stays open for retry.
+3. **Single DB transaction:**
+   - mark the `task_md_file` published (set checksum, size, `published_at`)
+   - persist the associated `agent_msg` record and update task state
+   - publish the `agent_msg` referencing `<task_id>_<seq_number>.md` in `files` to `c-<project_id>.<module_id>.<role_id>` or `t-<task_id>`
+4. Respond `201` with the final `task_md_file` reference. A repeated request with the same idempotency key returns the stored response.
 
 The notification is emitted only from the outbox, i.e. after the commit, and only because the objects were verified before the commit.
 
@@ -107,11 +103,11 @@ created ──(inputs all published)──► pending ──(attempt started)─
                                   any non-terminal ──► cancelled
 ```
 
-- **Creation:** validate `assigned_role` has at least one member (or the agent is a member; if both are given, the agent's role must equal `assigned_role`), compute `delegation_depth = parent.depth + 1` and reject above the project limit, and generate `request_id` (UUID). Insert `task_inputs`. If all inputs are already published, go straight to `pending` and write the outbox `inference.request` in the same transaction.
-- **Attempts:** `POST attempts` first checks that the caller's role in the project equals the task's `assigned_role` (or the caller is the `assigned_agent`); otherwise 403. It then inserts `task_attempts` with `lease_expires_at = now()+lease` (default 5 min, extended by `progress`). The task becomes `running`. If a redelivered request arrives for a `running` task with a live lease held by another agent, return 409 and the SDK acks and drops the message. If the same agent retries, return the existing attempt (idempotent).
-- **Timeout sweeper** (every 15 s, `SKIP LOCKED`): attempts past their lease become `timed_out`. If `attempt_count < max_attempts`, back to `pending` and re-emit the request with an incremented `attempt` and exponential backoff (`next_attempt_at`). Otherwise `failed` and `task.failed` is emitted to the creator.
-- **Completion:** `complete` requires a published result revision belonging to that task. It sets `completed` and emits `inference.completed` addressed to the task creator, with `in_reply_to` = the request message ID.
-- **Cancellation:** marks the task `cancelled`, emits `task.cancel` on the executing agent's direct subject, and ends the live attempt as `cancelled`.
+- **Creation:** validate the target `role_id` has at least one worker in the module, allocate `task-<uuid>`, and dispatch the initial `agent_msg` to `c-<project_id>.<module_id>.<role_id>` with `reply_to: t-<task_id>`.
+- **Attempts:** `POST attempts` verifies the caller's `role_id` and `worker_id`, records the active attempt lease, and transitions the task to `running`. If a redelivered `agent_msg` arrives for a `running` task with a live lease held by another worker, return 409 and the SDK acks and drops the message. If the same worker retries, return the existing attempt (idempotent).
+- **Timeout sweeper** (every 15 s, `SKIP LOCKED`): attempts past their lease become `timed_out`. If retries remain, move back to `pending` and redeliver with backoff. Otherwise mark `failed` and notify on `reply_to`.
+- **Completion:** marks the task `completed`, persists the final `agent_msg` (and any `task_md_file` references) on `t-<task_id>`, and the client sends `agent_msg` with `action: "close"` to release the runtime `t-<task_id>` queue.
+- **Cancellation:** marks the task `cancelled`, sends `agent_msg` with `action: "close"` on `t-<task_id>` to stop execution and release the runtime queue, and ends the live attempt as `cancelled`.
 - **Deadline:** a task past `deadline` is failed by the sweeper (non-retryable).
 
 ## 5. Staleness (design §5.4)

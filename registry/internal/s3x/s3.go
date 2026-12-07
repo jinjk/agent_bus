@@ -65,7 +65,7 @@ func (s *Store) PutURL(ctx context.Context, key string, o Object) (Upload, error
 	if e != nil {
 		return Upload{}, e
 	}
-	headers := map[string]string{"Content-Type": o.ContentType, "Content-Length": fmt.Sprint(o.Size), "x-amz-checksum-sha256": checksum, "If-None-Match": "*"}
+	headers := map[string]string{}
 	for k, v := range p.SignedHeader {
 		if len(v) > 0 {
 			headers[k] = v[0]

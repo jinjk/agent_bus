@@ -255,4 +255,5 @@ Key patterns, built in `taskScopedKey()` in [documents.go](../../registry/intern
 
 | Date | Item | Decision | Follow-up |
 |---|---|---|---|
-| | | | |
+| 2026-12-07 | W4 / attachments | Remove `document_attachments` / `child_files` from the design for now; add back later only if a concrete non-Markdown use case requires it. | Removed from design docs; code/schema cleanup to follow when migrating to `doc/schema/entities.schema.json`. |
+| 2026-12-07 | Q1, M1–M4, W1, S1–S3 | Adopt the target data structure in `doc/schema/entities.schema.json`: prefixed-UUID IDs (`project-`, `module-`, `role-`, `worker-`, `task-`), listening-dispatch subjects (`c-<project_id>.<module_id>.<role_id>` and per-task `t-<task_id>` released via `action: "close"`), `agent_msg` replacing `envelope.v1`, `task_md_file` (`<task_id>_<seq_number>.md` starting at `1000000`) in MinIO `agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`, and local workspace `<project_name>/<module_name>/<role_name>/<task_id>` (using entity names for readability). | Design docs (`doc/design/*.md`) updated; runtime Go/Python/SQL migration to follow. |

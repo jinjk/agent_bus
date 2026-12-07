@@ -2,20 +2,40 @@ package natsx
 
 import "testing"
 
-func TestConsumerNamesSeparateProjectAndMember(t *testing.T) {
-	role, direct := ConsumerNames("A-B", "M", "C", "C")
-	otherRole, otherDirect := ConsumerNames("A", "B-C", "M", "B-C")
-	if role == otherRole || direct == otherDirect {
-		t.Fatal("different project memberships share a consumer")
+const (
+	testProject = "project-11111111-1111-4111-8111-111111111111"
+	testModule  = "module-22222222-2222-4222-8222-222222222222"
+	testRole    = "role-33333333-3333-4333-8333-333333333333"
+	testWorker  = "worker-44444444-4444-4444-8444-444444444444"
+	testTask    = "task-55555555-5555-4555-8555-555555555555"
+)
+
+func TestRoleAndTaskQueueSubjects(t *testing.T) {
+	wantRole := "c-" + testProject + "." + testModule + "." + testRole
+	if got := RoleQueueSubject(testProject, testModule, testRole); got != wantRole {
+		t.Fatalf("RoleQueueSubject = %q, want %q", got, wantRole)
 	}
-	demoRole, demoDirect := ConsumerNames("PROJECT-001", "default", "planner", "planner-1")
-	if demoRole != "role-11-PROJECT-001-7-default-7-planner-" || demoDirect != "agent-PROJECT-001-planner-1" {
-		t.Fatal("demo consumer names do not match the module-role and direct ACLs")
+	if got := RoleQueueSubject("PROJECT-001", testModule, testRole); got != "" {
+		t.Fatalf("legacy project ID should be rejected, got %q", got)
 	}
-	if got := ModuleRoleSubject("proj1", "billing", "planner"); got != "proj1.billing.planner" {
-		t.Fatalf("unexpected module-role subject: %s", got)
+	wantTask := "t-" + testTask
+	if got := TaskQueueSubject(testTask); got != wantTask {
+		t.Fatalf("TaskQueueSubject = %q, want %q", got, wantTask)
 	}
-	if got := ModuleRoleSubject("bad.project", "billing", "planner"); got != "" {
-		t.Fatalf("invalid project token produced subject %q", got)
+	if got := TaskQueueSubject("TASK-1"); got != "" {
+		t.Fatalf("legacy task ID should be rejected, got %q", got)
+	}
+}
+
+func TestACLAllowsRoleAndTaskQueues(t *testing.T) {
+	acl, err := ACL(testProject, testModule, testRole, testWorker)
+	if err != nil {
+		t.Fatalf("ACL failed: %v", err)
+	}
+	if acl["publish"] == nil || acl["subscribe"] == nil {
+		t.Fatalf("unexpected ACL shape: %#v", acl)
+	}
+	if _, err := ACL("bad", testModule, testRole, testWorker); err == nil {
+		t.Fatal("expected invalid project ID to fail ACL")
 	}
 }

@@ -8,11 +8,10 @@ Role instructions remain in the registry. Initial skill files are repository tem
 
 ## 1. Conventions
 
-- Internal PK: `bigint generated always as identity` where a surrogate is needed. External identifiers are `text` columns with `CHECK` formats (see 04 §3).
+- Primary identifiers are globally unique prefixed UUIDs: `project-<uuid>`, `module-<uuid>`, `role-<uuid>`, `worker-<uuid>`, `task-<uuid>` (see 04 §3).
 - Every table has `created_at timestamptz default now()`. Mutable tables also have `updated_at` (trigger).
-- Project-scoped human IDs are unique together with `project_id`: `(project_id, id)`.
 - Status columns use `text` + `CHECK (... IN (...))`, not enum types, to allow additive migrations.
-- Tenancy guard: every project-scoped table includes `project_id`, and every FK between project-scoped tables includes it too (composite FKs). Cross-project references are therefore impossible at the DB level.
+- Tenancy guard: project-scoped records retain `project_id` (and workers carry `project_id`, `module_id`, `role_id`) so cross-project references are rejected at the DB level.
 
 ## 2. Tables
 
@@ -20,47 +19,49 @@ Role instructions remain in the registry. Initial skill files are repository tem
 
 ```sql
 projects(
-  project_id text primary key,                 -- e.g. PROJECT-001
-  name citext not null unique, description text,
+  id text primary key,                         -- project-<uuid>
+  name citext not null unique,
+  creator text not null,
+  description text,
   status text not null check (status in ('active','archived')) default 'active',
   created_at, updated_at)
 
 project_details(
-  project_id text primary key references projects,
-  storage_prefix text not null,                -- logical s3 prefix, e.g. s3://projects/PROJECT-001/
+  project_id text primary key references projects(id),
+  storage_prefix text not null,                -- logical s3 prefix, e.g. s3://agent_bus/<project>/
   repository_url text null,
   instructions text, configuration jsonb not null default '{}')
   -- configuration keys: max_delegation_depth, max_attempts_default, task_timeout_s,
-  --                     max_attachment_bytes, allow_cross_trace_refs (false)
+  --                     max_document_bytes, allow_cross_trace_refs (false)
 
-agents(
-  agent_id text primary key,                   -- stable, token-safe: ^[A-Za-z0-9_-]{1,64}$
-  name text not null, description text,
-  capabilities jsonb not null default '[]', metadata jsonb not null default '{}',
+modules(
+  id text primary key,                         -- module-<uuid>
+  project_id text not null references projects(id),
+  name text not null,
+  creator text not null,
+  description text,
+  created_at, updated_at)
+
+roles(
+  id text primary key,                         -- role-<uuid>
+  name text not null,
+  description text,
+  instructions text,
+  permissions jsonb not null default '[]',     -- default permission set for the role
+  input_schema jsonb null, output_schema jsonb null)
+
+workers(
+  id text primary key,                         -- worker-<uuid> (instance of a role)
+  name text not null,
+  role_id text not null references roles(id),
+  module_id text not null references modules(id),
+  project_id text not null references projects(id),
+  workspace_path text not null,                -- <project_name>/<module_name>/<role_name>
   status text not null check (status in ('online','offline','disabled')) default 'offline',
   max_concurrency int not null default 1 check (max_concurrency > 0),
   last_heartbeat timestamptz, created_at, updated_at)
 
-roles(
-  role_id text primary key,                    -- manager, planner, developer, reviewer...
-  name, description, instructions text,
-  permissions jsonb not null default '[]',     -- default permission set for the role
-  input_schema jsonb null, output_schema jsonb null)
-
-project_members(
-  project_id text references projects, agent_id text references agents,
-  module_id text not null, role_id text not null references roles,
-  local_directory text null,                   -- path on the agent's host: the role-specific workspace; informational to the registry
-  permissions jsonb not null default '[]',     -- additive overrides: task.create, doc.publish, ...
-  primary key (project_id, agent_id),
-  foreign key (project_id, module_id, role_id) references module_roles)
-
-modules(project_id, module_id, name, primary key (project_id, module_id))
-module_roles(project_id, module_id, role_id,
-  primary key (project_id, module_id, role_id))
-create index on project_members (project_id, module_id, role_id);
-
-credentials(agent_id, key_id, secret_hash, expires_at, revoked_at, ...)  -- see 08
+credentials(worker_id, key_id, secret_hash, expires_at, revoked_at, ...)  -- see 08
 ```
 
 ### Traces, documents, tasks
@@ -103,11 +104,6 @@ document_dependencies(                                -- edges: dependent -> sou
   check (not (dependent_id = source_id and dependent_rev = source_rev)))
 create index on document_dependencies (project_id, source_id, source_rev);  -- reverse lookups
 
-document_attachments(
-  project_id, document_id, revision, rel_path text, content_type text,
-  size_bytes bigint, checksum_sha256 text,
-  primary key (project_id, document_id, revision, rel_path))
-
 document_staleness(
   project_id, document_id, revision,                 -- the potentially stale revision
   caused_by_id, caused_by_rev,                        -- the newer source revision
@@ -116,34 +112,40 @@ document_staleness(
   primary key (project_id, document_id, revision, caused_by_id, caused_by_rev))
 
 tasks(
-  project_id, task_id text, trace_id, parent_task_id text null,
-  kind text check (kind in ('root','inference')),
-  subject, description,   created_by_agent_id, module_id text not null,
-  assigned_role text null, assigned_agent_id text null,   -- at least one non-null for kind=inference
-  bound_worker_id text null, bound_worker_agent_id text null,
+  id text primary key,                                   -- task-<uuid> (globally unique)
+  name text not null,
+  labels jsonb not null default '{}',
+  role_id text not null references roles(id),
+  worker_id text not null references workers(id),        -- carries role/module/project info
+  workspace_path text not null,                          -- <worker.workspace_path>/<task_id>
+  agent_session_id text null,
   status text check (status in ('created','pending','running','completed','failed','cancelled')),
-  priority int default 0, deadline timestamptz null,
-  attempt_count int default 0, max_attempts int not null,
-  delegation_depth int not null, request_id text not null, -- stable ID for dedup
-  result_document_id text null, result_revision text null,
-  primary key (project_id, task_id), unique (project_id, request_id))
+  next_file_seq bigint not null default 1000000,         -- sequence service for <task_id>_<seq_number>.md
+  created_at, updated_at)
 
-task_inputs(project_id, task_id, document_id, revision,     -- required inputs (fan-in)
-  primary key (project_id, task_id, document_id, revision))
-
-task_attempts(
-  project_id, task_id, attempt int, agent_id, worker_id text, started_at, lease_expires_at,
-  ended_at, outcome text check (outcome in ('running','succeeded','failed','timed_out','cancelled')),
-  error text, primary key (project_id, task_id, attempt))
+task_md_files(
+  file_name text primary key,                            -- <task_id>_<seq_number>.md (seq >= 1000000)
+  task_id text not null references tasks(id),
+  parent_dir text not null,                              -- <project_name>/<module_name>/<role_name>/<task_id>
+  storage text not null default 'minio' check (storage = 'minio'),
+  fields_in_md_file jsonb not null,                      -- trace_id, project_id, from, to, subject, history, content
+  checksum_sha256 text null, size_bytes bigint null,
+  created_at, published_at timestamptz null)
 ```
 
 ### Messaging and operations
 
 ```sql
-messages(                                              -- audit trail only, never the delivery path
-  message_id text primary key, project_id, trace_id, task_id,
-  from_ref text, to_ref text, type text, document_id, document_rev,
-  in_reply_to text, created_at, envelope jsonb)
+messages(                                              -- persisted agent_msg history (kept after task queue close)
+  id uuid primary key,
+  task_id text not null references tasks(id),
+  trace_id text not null,
+  reply_to text not null,                              -- c-<project_id>.<module_id>.<role_id> or t-<task_id>
+  from_endpoint jsonb not null,                        -- {"role_id": "...", "worker_id"?: "..."}
+  to_endpoint jsonb not null,                          -- {"role_id": "...", "worker_id"?: "..."}
+  content text not null,
+  files jsonb null,                                    -- optional list of <task_id>_<seq_number>.md
+  created_at timestamptz not null default now())
 
 outbox(
   event_id uuid primary key, project_id, subject text, msg_type text,
@@ -167,7 +169,7 @@ For each task communication, index its immutable Markdown revision by project, t
 
 ## 3. Integrity rules implemented in the DB
 
-1. **Immutability:** a `BEFORE UPDATE OR DELETE` trigger on `document_revisions` allows only `reserved→published` and `reserved→abandoned`, and sets `checksum_sha256`, `size_bytes` and `published_at` at publish. It rejects every change once published. `document_dependencies` and `document_attachments` are append-only once the revision is published.
+1. **Immutability:** a `BEFORE UPDATE OR DELETE` trigger on `document_revisions` allows only `reserved→published` and `reserved→abandoned`, and sets `checksum_sha256`, `size_bytes` and `published_at` at publish. It rejects every change once published. `document_dependencies` is append-only once the revision is published.
 2. **Dependency sources must be published:** a constraint trigger on `document_dependencies` insert checks that the source revision has `status='published'`.
 3. **No cycles:** a new revision can only depend on already-published revisions, so cycles are structurally impossible. A defensive recursive-CTE check runs inside the publish transaction and is covered by a test.
 4. **Same project and trace:** composite FKs enforce the same project. The publish service enforces the same trace unless `allow_cross_trace_refs` is set (D8).

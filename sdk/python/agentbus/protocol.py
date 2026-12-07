@@ -1,4 +1,4 @@
-"""Strict, bounded parsing. Markdown bytes are returned without normalization."""
+"""Strict, bounded parsing for entities.schema.json (agent_msg and task_md_file)."""
 
 from __future__ import annotations
 
@@ -15,10 +15,22 @@ from referencing import Registry, Resource
 from yaml.nodes import MappingNode, ScalarNode, SequenceNode
 from yaml.tokens import AliasToken, AnchorToken, TagToken
 
-from .models_generated import EVENT_ADAPTER, DocumentMetadata, EventEnvelope
+from .models_generated import AgentMsg, TaskMdFields
 
 MAX_ENTRY = 1 << 20
-TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+MAX_MESSAGE = 65536
+MIN_FILE_SEQ = 1000000
+
+_UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+UUID_RE = re.compile(rf"^{_UUID}$")
+PROJECT_ID_RE = re.compile(rf"^project-{_UUID}$")
+MODULE_ID_RE = re.compile(rf"^module-{_UUID}$")
+ROLE_ID_RE = re.compile(rf"^role-{_UUID}$")
+WORKER_ID_RE = re.compile(rf"^worker-{_UUID}$")
+TASK_ID_RE = re.compile(rf"^task-{_UUID}$")
+TASK_MD_FILE_RE = re.compile(rf"^task-{_UUID}_[1-9][0-9]{{6,}}\.md$")
+ROLE_QUEUE_SUBJECT_RE = re.compile(rf"^c-project-{_UUID}\.module-{_UUID}\.role-{_UUID}$")
+TASK_QUEUE_SUBJECT_RE = re.compile(rf"^t-task-{_UUID}$")
 
 
 class ProtocolError(ValueError):
@@ -27,34 +39,49 @@ class ProtocolError(ValueError):
         super().__init__(f"{code}: {detail}")
 
 
-root = files("agentbus").joinpath("schemas")
-resources = {}
-for directory in (root, root.joinpath("events")):
-    for path in directory.iterdir():
-        if path.name.endswith(".json"):
-            schema = json.loads(path.read_text())
-            resources[schema["$id"]] = Resource.from_contents(schema)
-registry = Registry().with_resources(resources.items())
+_root = files("agentbus").joinpath("schemas")
+_entities_schema = json.loads(_root.joinpath("entities.schema.json").read_text())
+_base_id = _entities_schema["$id"]
+_registry = Registry().with_resource(_base_id, Resource.from_contents(_entities_schema))
+
 validators = {
-    name: Draft202012Validator(
-        json.loads(root.joinpath(name).read_text()),
-        registry=registry,
+    "agent_msg": Draft202012Validator(
+        {"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": f"{_base_id}#/$defs/agent_msg"},
+        registry=_registry,
         format_checker=FormatChecker(),
-    )
-    for name in ("document.frontmatter.v1.json", "envelope.v1.json")
+    ),
+    "task_md_file": Draft202012Validator(
+        {"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": f"{_base_id}#/$defs/task_md_file"},
+        registry=_registry,
+        format_checker=FormatChecker(),
+    ),
+    "task_md_file_fields": Draft202012Validator(
+        {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$ref": f"{_base_id}#/$defs/task_md_file/properties/fields_in_md_file",
+        },
+        registry=_registry,
+        format_checker=FormatChecker(),
+    ),
 }
 
 
-def validate_path(path: str) -> str:
+def validate_path_segment(segment: str) -> str:
     if (
-        not isinstance(path, str)
-        or not path.startswith("files/")
-        or unicodedata.normalize("NFC", path) != path
-        or any(c in path for c in "\\\x00\r\n")
-        or any(p in ("", ".", "..") or len(p.encode()) > 255 for p in path.split("/"))
+        not isinstance(segment, str)
+        or segment in ("", ".", "..")
+        or len(segment.encode()) > 255
+        or unicodedata.normalize("NFC", segment) != segment
+        or any(c in segment for c in "/\\\x00\r\n")
     ):
-        raise ProtocolError("InvalidDocument", "unsafe attachment path")
-    return path
+        raise ProtocolError("InvalidPathSegment", f"unsafe path segment: {segment!r}")
+    return segment
+
+
+def validate_task_md_file_name(file_name: str) -> str:
+    if not isinstance(file_name, str) or not TASK_MD_FILE_RE.match(file_name):
+        raise ProtocolError("InvalidDocument", f"invalid task_md_file name: {file_name!r}")
+    return file_name
 
 
 class StrictLoader(yaml.SafeLoader):
@@ -105,7 +132,7 @@ def check_node(node: Any, depth: int = 0) -> None:
             raise ProtocolError("UnsafeYAML", "unsupported scalar")
 
 
-def parse_document(data: bytes) -> tuple[DocumentMetadata, bytes]:
+def parse_document(data: bytes) -> tuple[TaskMdFields, bytes]:
     if len(data) > MAX_ENTRY or not data.startswith(b"---\n"):
         raise ProtocolError("InvalidDocument", "entry size or opening delimiter")
     end = data.find(b"\n---\n", 4)
@@ -126,41 +153,36 @@ def parse_document(data: bytes) -> tuple[DocumentMetadata, bytes]:
         metadata = yaml.load(header, Loader=StrictLoader)
     except (yaml.YAMLError, UnicodeError, RecursionError) as exc:
         raise ProtocolError("UnsafeYAML", "invalid YAML") from exc
+    body = data[end + 5 :]
+    if "content" not in metadata:
+        metadata["content"] = body.decode("utf-8")
     try:
-        validators["document.frontmatter.v1.json"].validate(metadata)
+        validators["task_md_file_fields"].validate(metadata)
     except Exception as exc:
         raise ProtocolError("InvalidDocument", str(exc)) from exc
-    seen = set()
-    for entry in metadata["child_files"]:
-        path = validate_path(entry if isinstance(entry, str) else entry["path"])
-        if path in seen:
-            raise ProtocolError("InvalidDocument", "duplicate attachment")
-        seen.add(path)
-    for ref in metadata["history"]:
-        if (ref["id"], ref["revision"]) == (metadata["id"], metadata["revision"]):
-            raise ProtocolError("InvalidDocument", "self reference")
-    return DocumentMetadata.model_validate(metadata), data[end + 5 :]
+    return TaskMdFields.model_validate(metadata), body
 
 
 def render_document(
-    metadata: dict[str, Any] | DocumentMetadata, body: str | bytes
+    metadata: dict[str, Any] | TaskMdFields, body: str | bytes | None = None
 ) -> bytes:
-    values = (
-        metadata.model_dump(by_alias=True, exclude_none=True)
-        if isinstance(metadata, DocumentMetadata)
-        else metadata
+    if isinstance(metadata, TaskMdFields):
+        values = metadata.model_dump(by_alias=True, exclude_none=True)
+    else:
+        values = dict(metadata)
+    raw_body = (
+        body
+        if body is not None
+        else values.get("content", "")
     )
+    body_bytes = raw_body.encode("utf-8") if isinstance(raw_body, str) else raw_body
+    front = {k: v for k, v in values.items() if k != "content"}
     # JSON values are valid YAML 1.2 and avoid accidental scalar conversions.
     header = "\n".join(
         f"{k}: {json.dumps(v, ensure_ascii=False, allow_nan=False, default=_model_json)}"
-        for k, v in values.items()
+        for k, v in front.items()
     )
-    data = (
-        b"---\n"
-        + header.encode()
-        + b"\n---\n"
-        + (body.encode() if isinstance(body, str) else body)
-    )
+    data = b"---\n" + header.encode("utf-8") + b"\n---\n" + body_bytes
     parse_document(data)
     return data
 
@@ -171,21 +193,21 @@ def _model_json(value: Any) -> Any:
     raise TypeError(f"{type(value).__name__} is not JSON serializable")
 
 
-def validate_envelope(data: bytes) -> EventEnvelope:
-    if len(data) > 65536:
-        raise ProtocolError("InvalidEnvelope", "message exceeds 64 KiB")
+def validate_agent_msg(data: bytes) -> AgentMsg:
+    if len(data) > MAX_MESSAGE:
+        raise ProtocolError("InvalidMessage", "message exceeds 64 KiB")
     try:
         value = json.loads(data)
-        validators["envelope.v1.json"].validate(value)
-        return EVENT_ADAPTER.validate_python(value)
+        validators["agent_msg"].validate(value)
+        return AgentMsg.model_validate(value)
     except Exception as exc:
-        raise ProtocolError("InvalidEnvelope", "invalid envelope") from exc
+        raise ProtocolError("InvalidMessage", str(exc)) from exc
 
 
-def contained(root: Path, path: str) -> Path:
-    validate_path(path)
+def contained_file(root: Path, file_name: str) -> Path:
+    validate_task_md_file_name(file_name)
     base = root.resolve()
-    dest = (base / path).resolve()
+    dest = (base / file_name).resolve()
     if not dest.is_relative_to(base):
         raise ProtocolError("InvalidDocument", "path escapes workspace")
     return dest

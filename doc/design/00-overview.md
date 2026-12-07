@@ -24,10 +24,10 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 
 | # | Open item | Default chosen |
 |---|---|---|
-| D1 | ID allocation | The registry allocates IDs per project: documents `{prefix}{n}` (M1, P1, D1…), revisions `R{n}`, traces `T{n}`, tasks `TASK-{n}`. Prefix comes from the document type. Internal PKs are bigint/UUID; human IDs are unique per project. |
-| D2 | Revision concurrency | Optimistic. A publish must name `previous_revision`; the registry rejects it with 409 unless it equals the current revision. Revision numbers are allocated on reservation, under a row lock on `documents`. |
-| D3 | Recipient syntax | `to[]` entries are strings: bare `planner` = role (the default, principle 3), `agent:<agent_id>` = specific agent. The prefix keeps role names and agent IDs from colliding. |
-| D4 | Informational vs executable | Only `inference.request` (and `task.cancel`) are executable and go through the work-queue stream. `result.published`, `inference.dependency.changed` and `task.*` are informational events. A document's `to` is metadata; delivery happens only through a task or event. |
+| D1 | ID allocation | Globally unique prefixed UUIDs for all core entities: `project-<uuid>`, `module-<uuid>`, `role-<uuid>`, `worker-<uuid>`, `task-<uuid>`. Message IDs (`agent_msg.id`) are UUIDs. Task Markdown files are named `<task_id>_<seq_number>.md`, where `<seq_number>` is allocated by a sequence service starting at `1000000`. |
+| D2 | Revision concurrency | Optimistic. Sequential `<seq_number>` allocation (starting at `1000000`) orders immutable `task_md_file` documents per task without overwriting prior files. |
+| D3 | Endpoint addressing | `from` and `to` on `agent_msg` and `task_md_file` are structured endpoint objects: `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}`. `role_id` is required; `worker_id` identifies a concrete worker instance when known. |
+| D4 | Queue routing | Listening-dispatch pattern: `role_message_queue` (`c-<project_id>.<module_id>.<role_id>`) receives incoming requests; when a new task arrives, the handling agent creates a `task_message_queue` (`t-<task_id>`) and handles subsequent request/reply messages via `t-<task_id>` using `reply_to`. |
 | D5 | Must results belong to a task? | Yes, except root requirements. A human/manager root requirement is created via `POST /projects/{id}/requirements`, which creates a trace plus an implicit root task of kind `root` (already completed). |
 | D6 | Fan-in / dependencies | Tasks carry `task_inputs` (required document refs). The registry holds a task in `created` until all inputs are published, then moves it to `pending` and emits the request. The bus does not enforce this. |
 | D7 | Downstream delegation | Any agent with the `task.create` permission delegates by creating a task. Completion goes to the requester; routing onward is a separate create-task call. `delegation_depth` is limited (default 5, per-project config). |
@@ -38,9 +38,9 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 | D12 | Roles, workers and runners | An agent holds exactly one module-role per project (`project_members` is unique on project and agent). The authorized client hosts local worker contexts for that membership up to `max_concurrency`; each context is bound to at most one executing task. A participant needing several roles in a project registers one agent ID per role. |
 | D13 | Agent harness integration | [OpenCode is the first planned real adapter](../tasks/changes/opencode-harness-adapter.md). Harnesses are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions and configured skills are made available to the harness; each new task gets its own conversation (07 §3). |
 | D14 | Worker sessions and rechecks | A bound task retains its worker and its own session. One task executes at a time per worker; a recheck parks that session and releases the slot. A reply is routed by task ID and queues resumption. A replacement runner for the same worker can recover recorded history. Role status lists each worker and its tasks. See the [design](agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned) and [implemented scope](status.md). |
-| D15 | Module hierarchy | `project.module.role.worker.task <--> agent session`. A module groups roles for one area of work within a project. Each membership has one module-role; task and artifact records retain the module. See [target terminology](agent-message-bus-design.md#target-terminology). |
-| D16 | Role skills and task workspace | Repository `templates/` supplies role skills initially, with module-role and role-specific overrides. The SDK creates `{workspace}/{task_id}/doc` and `input`; exact Markdown revisions are copied to read-only `input/`. MinIO remains immutable artifact storage, not the live workspace. Skill provisioning/versioning in MinIO is deferred. |
-| D17 | Module-role queue dispatch | The durable work subject is `{project_id}.{module_id}.{role_id}`. It omits worker and task tokens. The authorized Agent Bus client dispatches to local worker contexts under `max_concurrency`, while the registry binds retries to the same context. Legacy project-role deliveries remain consumable for the default module during migration. |
+| D15 | Module hierarchy | `project -> module -> role -> worker -> task <--> agent_session_id`. A module groups roles within a project. A `worker` is a concrete instance of a `role` carrying `project_id`, `module_id`, `role_id`, and `workspace_path`. See [target terminology](agent-message-bus-design.md#target-terminology). |
+| D16 | Role skills and task workspace | Repository `templates/` supplies role skills initially, with module-role and role-specific overrides. Each worker uses `workspace_path: <project_name>/<module_name>/<role_name>`, and each task uses `<worker.workspace_path>/<task_id>`. MinIO (`agent_bus` bucket) stores persisted `task_md_file` documents at `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`, not the live workspace. |
+| D17 | Listening-dispatch queues | Role listening queue subject is `c-<project_id>.<module_id>.<role_id>`. When a new task arrives, the agent creates a per-task queue `t-<task_id>` (globally unique `task-<uuid>`, so no project ID is needed) and conducts task req/resp on it. On task completion, the client sends a close message to release the runtime queue while preserving persisted messages and history. |
 
 ## 2. Repository layout
 
@@ -48,14 +48,13 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 agent_bus/
 ├── doc/
 │   ├── design/              # architecture, component designs, implementation status
+│   ├── schema/              # canonical entity and message schema (entities.yml, entities.schema.json)
 │   └── tasks/
 │       ├── changes/         # active change plans
 │       └── done/            # completed change plans
 ├── deploy/                  # docker-compose, nats.conf, minio bootstrap, .env.example
 ├── schemas/                 # JSON Schema 2020-12 + conformance vectors (shared by all languages)
-│   ├── document.frontmatter.v1.json
-│   ├── envelope.v1.json
-│   ├── events/*.v1.json
+│   ├── entities.schema.json # canonical entity, queue, agent_msg, and task_md_file schema
 │   └── vectors/{valid,invalid}/
 ├── registry/                # Go module
 │   ├── cmd/registryd/
@@ -86,11 +85,11 @@ M0 Contracts ──► M1 Infra ──► M2 Registry core ──► M3 Publish 
 | **M0 Contracts** | Schemas (04), OpenAPI skeleton, state machines, conformance vectors | Schemas validate all vectors. OpenAPI lints. The Phase 3 "finalize schema" item is done. |
 | **M1 Infra** (design Phase 1) | Compose stack (01), migrations tooling | `make up` starts NATS+JS, MinIO and Postgres. Streams and bucket bootstrap are idempotent. |
 | **M2 Registry core** (Phase 2) | Projects, agents, roles, memberships, heartbeat, tasks CRUD and state machine (02, 03) | API tests pass. Heartbeat marks agents online/offline. |
-| **M3 Publish pipeline** (Phase 2/3) | Reserve → upload → publish, dependencies, attachments, staleness (03, 06) | Idempotent publish. Cycle and unpublished-ref rejection. Stale flagging works via recursive SQL. |
+| **M3 Publish pipeline** (Phase 2/3) | Reserve → upload → publish, dependencies, staleness (03, 06) | Idempotent publish. Cycle and unpublished-ref rejection. Stale flagging works via recursive SQL. |
 | **M4 NATS delivery** (Phase 3) | Outbox relay, streams/consumers, role and direct routing, ACL generation (05) | A request reaches exactly one role worker. The relay survives a NATS outage without loss. |
 | **M5 SDK** (Phase 3) | Python SDK: identity, subscribe, pull/push, task lifecycle (07) | The design section 9 example runs against a local stack. |
 | **M5b Harness** (Phase 3) | Runner, task-scoped MCP server, stub harness, first real adapter (07 §3). Follows M5 and runs alongside M6; SDK-only agents do not depend on it. | A stub harness completes a planner task end to end; a crash or hang still yields one published result. |
-| **M6 PoC** (Phase 4) | M1:R1→P1:R1→reviewer, M1:R2 stale propagation, failure scenarios (09) | All Phase 4 checklist items are automated in CI. |
+| **M6 PoC** (Phase 4) | Manager→planner→reviewer via `c-`/`t-` queues, `agent_msg` + `task_md_file`, `action: "close"`, failure scenarios (09) | All Phase 4 checklist items are automated in CI. |
 | **M7 Hardening** | TLS, ACL tests, metrics, retention, MinIO edition check, Go SDK | Security checklist (08) is green. Deployment doc written. |
 
 ## 4. Cross-cutting rules (apply to every component)
@@ -101,7 +100,7 @@ M0 Contracts ──► M1 Infra ──► M2 Registry core ──► M3 Publish 
 4. **Idempotency everywhere.** Every mutating API call accepts an `Idempotency-Key`. Every consumer dedups on `message_id`.
 5. **Registry is the authority** for identity, membership, task state and document visibility. NATS carries references. S3 holds bytes.
 6. **Received content is untrusted data.** The SDK never executes document content. It exposes it as data only. For harness agents the content reaches a model that has tools, so containment comes from the sandbox, the tool allowlist and task-scoped credentials (07 §3.6).
-7. **Everything bounded.** Retries, attempts, delegation depth, message size, attachment size, concurrency.
+7. **Everything bounded.** Retries, attempts, delegation depth, message size, document size, concurrency.
 8. **The model never operates the bus.** Delivery, leases, acks and completion belong to deterministic runtime code. Identity and role come from credentials and the registry, never from model output.
 
 ## 5. Remaining open questions (not blocking the MVP)

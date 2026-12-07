@@ -39,14 +39,16 @@ Each transport adapter has an interface and an in-memory fake, so handler code a
 - Typed methods per endpoint (generated from `openapi.yaml`). Automatic `Idempotency-Key` on mutations (stable across the SDK's own retries). Retry with jittered backoff on 5xx/429/network errors only. Maps problem+json to typed exceptions (`StaleBase`, `NotPublished`, `Forbidden`, `ChecksumMismatch`, `LeaseConflict`…).
 
 ### 2.4 BusClient
-- Binds to the **pre-provisioned** durable consumers (05 §3): the module-role queue and the client's direct consumer. It receives work independently of worker availability; the runtime dispatches each delivery to an eligible worker or starts one within configured limits. Ack/Nak/Term/InProgress helpers. Core NATS heartbeat publisher. Reconnect with resubscribe and no message loss (JetStream handles replay).
+- Listens on the worker's `role_message_queue` (`c-<project_id>.<module_id>.<role_id>`) for incoming `agent_msg` requests. When a new task arrives, creates/binds the per-task `task_message_queue` (`t-<task_id>`) and conducts subsequent task req/resp via `t-<task_id>` (`reply_to`). Releases the runtime `t-<task_id>` queue on receiving the close message after task completion, while messages and chat history remain persisted.
 - BusClient is internal to the runtime. Handler code, and in particular a model inside a harness, never sees subjects, acks or leases.
 
 ### 2.5 ArtifactClient
-- Presigned PUT/GET over HTTPS (streamed, multipart, resumable), sha256 verification on download, path containment (06 §3, §5), local cache keyed by sha256.
+- Presigned PUT/GET over HTTPS for `task_md_file` objects in MinIO (`s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`), sha256 verification on download, local cache keyed by sha256.
 
 ### 2.6 Workspace manager
-- Per-task workspace under the bound membership's `local_directory` (configurable root). Layout: `{local_directory}/{task_id}/doc/` and `input/`. The SDK pulls exact referenced Markdown revisions into `input/{document_id}-{revision}.md` and marks the files and directory read-only. Repository skill templates tell the role how to use this workspace. The SDK never uploads anything except files explicitly passed to `publish_result`; no sync or workspace scanning (principle 5).
+- Worker workspace path: `worker.workspace_path = <project_name>/<module_name>/<role_name>` (uses entity names for readability).
+- Task workspace path: `task.workspace_path = <worker.workspace_path>/<task_id>` (with `task.agent_session_id` recorded on the task).
+- The SDK fetches referenced `task_md_file` documents (`<task_id>_<seq_number>.md`) listed in `agent_msg.files` into the task workspace and never automatically uploads workspace files unless explicitly published.
 - Clean-up policy (keep on failure for debugging, delete on success, configurable).
 
 ### 2.7 Runtime / task lifecycle
@@ -77,7 +79,6 @@ async def plan(task: TaskContext):
         content=content,
         history=[requirement.ref],                      # explicit, exact refs
         recipients=["architect", "developer"],          # metadata only (D4)
-        files={"files/task-breakdown.json": path},      # optional attachments
     )
     await task.complete(result=result.ref)
 
@@ -94,7 +95,7 @@ Additional manager-side API: `agent.create_requirement(...)`, `agent.revise(doc_
 `publish_result` performs reserve → upload → publish and returns only after the registry confirms (publish is durable before `complete`). `history` defaults to `[task.input_refs]` if omitted, which ensures the derivation chain is recorded. The SDK rejects an empty `history` for a non-root document unless `allow_empty_history=True`.
 
 ### 2.9 Safety defaults
-- Document content is returned as inert data (`str`/bytes). There is no eval/exec, no auto-run of attachments, and no following of URLs inside documents.
+- Document content is returned as inert data (`str`/bytes). There is no eval/exec and no following of URLs inside documents.
 - Size limits on download and parse. Secrets are never logged (token redaction).
 - `to` recipients are never treated as authorization.
 
@@ -154,7 +155,7 @@ Tools only. MCP prompts, resources and notifications are supported unevenly acro
 |---|---|
 | `get_task()` | Subject, description, input refs, deadline, definition of done |
 | `pull_document(id, revision)` | Downloads the exact revision into `{task_id}/input/{id}-{revision}.md`, returns the path and front matter. |
-| `publish_result(subject, content_path, files?, recipients?, history?, output_key="result")` | Reserve → upload → publish. The selected Markdown and files may come from the task's `doc/` workspace. `history` defaults to the task inputs. Returns the reference. |
+| `publish_result(subject, content_path, recipients?, history?, output_key="result")` | Reserve → upload → publish. The selected Markdown file may come from the task's `doc/` workspace. `history` defaults to the task inputs. Returns the reference. |
 | `report_progress(note)` | Emits `task.progress` |
 | `fail_task(reason, retryable)` | Records a failure reason for the runner to report |
 | `lineage(id, revision, direction)` | Read-only lineage query |

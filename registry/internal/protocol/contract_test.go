@@ -34,8 +34,8 @@ func TestSharedVectors(t *testing.T) {
 					}
 				} else {
 					var value any
-					if json.Unmarshal(data, &value) != nil || Validate("envelope.v1.json", value) != nil {
-						code = "InvalidEnvelope"
+					if json.Unmarshal(data, &value) != nil || ValidateAgentMsg(value) != nil {
+						code = "InvalidMessage"
 					}
 				}
 				want := ""

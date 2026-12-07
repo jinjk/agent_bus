@@ -17,7 +17,7 @@ Agents may run on different machines, use different programming languages, model
 |---|---|
 | Messaging | NATS (selected) |
 | Durable task and event delivery | NATS JetStream |
-| Shared inference results and attachments | MinIO via standard S3 API (selected design; deployment edition to be verified) |
+| Shared inference results | MinIO via standard S3 API (selected design; deployment edition to be verified) |
 | Agent workspace | Private local file system |
 | Registry | Required; PostgreSQL recommended |
 | Registry service | Go recommended; REST API |
@@ -57,7 +57,7 @@ NATS is the communication plane; MinIO is the shared artifact plane; the registr
 3. Address a role by default; address a specific agent when needed. Multiple agents can implement a role. An agent holds exactly one role in a project.
 4. Agents discover projects, participants, roles and capabilities through the registry.
 5. Only explicitly published inference results and relevant supporting files are shared through MinIO. Temporary files, private memory, execution environment and local work remain private.
-6. Every shareable inference result has a Markdown entry document with structured metadata. Attachments may be JSON, images, code, datasets or other formats.
+6. Every shareable inference result is a Markdown document with structured metadata.
 7. Every document has a logical ID; every change creates a new immutable revision. Never silently overwrite a published revision.
 8. Every derived result references the exact source document revisions that triggered or informed it.
 9. A trace ID connects the collaboration initiated by a requirement. Document, task, message and trace identities have distinct meanings.
@@ -79,62 +79,53 @@ PostgreSQL is recommended because the entities have relational constraints and d
 
 | Term | Meaning |
 |---|---|
-| Project | Top-level collaboration scope. A project contains one or more modules. |
-| Module | A named area of work within one project, such as `billing` or `search`. A module can have several roles; `billing.planner` and `search.planner` are distinct role scopes even if they use the same role definition. |
-| Role | A function within a module, such as planner or reviewer. A role can have several workers. |
-| Worker | A stable local execution context for one authorized Agent Bus client within a module-role. The client can host multiple contexts up to `max_concurrency`; each context executes at most one task at a time. |
-| Task | A unit of work. A task can target a module role before it has a worker; a successful claim binds it to a worker in that role. |
-| Agent session | The agent-owned execution context for one task, not a shared context for the worker or role. The bus can record an opaque session reference alongside the task ID. If recovery replaces that reference, the task ID stays the same and earlier references remain in history. |
+| Project | Top-level collaboration scope (`id: project-<uuid>`, `name`, `creator`, `description`). A project contains one or more modules. |
+| Module | A named area of work within one project (`id: module-<uuid>`, `name`, `creator`, `description`, `project_id`). |
+| Role | A function definition (`id: role-<uuid>`, `name`, `description`), such as planner or reviewer. A role can have several workers. |
+| Worker | A concrete instance of a role within a project module (`id: worker-<uuid>`, `name`, `role_id`, `module_id`, `project_id`, `workspace_path: <project_name>/<module_name>/<role_name>`). |
+| Task | A unit of work (`id: task-<uuid>`, `name`, `labels`, `role_id`, `worker_id`, `workspace_path: <worker.workspace_path>/<task_id>`, `agent_session_id`). Task IDs are globally unique. |
+| Agent session | The agent-owned execution context (`agent_session_id`) bound to one task. If recovery replaces that reference, the task ID stays the same and earlier history remains persisted. |
 
-For example, `shop.billing.planner.planner-1.TASK-42` identifies the worker binding for `TASK-42` in the `billing` module. The dotted form explains the relationship; it does not define an ID format, NATS subject, or filesystem path.
+All core entities use globally unique prefixed UUIDs (`project-<uuid>`, `module-<uuid>`, `role-<uuid>`, `worker-<uuid>`, `task-<uuid>`).
 
 #### Module-aware implementation
 
-The registry stores one module-role per agent membership. Each task records its module and binds to a stable local worker context on first claim. The worker context is part of the task binding, not a NATS subject token or a separately credentialed agent. Legacy project-role messages are interpreted as `module_id=default` during rollout.
+Each `worker` is an instance of a `role` carrying its `project_id`, `module_id`, `role_id`, and `workspace_path` (`<project_name>/<module_name>/<role_name>`). Each `task` references its `role_id` and `worker_id`, uses `workspace_path: <worker.workspace_path>/<task_id>`, and records its `agent_session_id`.
 
 | Entity / table | Important fields and purpose |
 |---|---|
-| `projects` | id, name, description, status, created_at, updated_at |
-| `project_details` | project_id, logical shared directory / storage prefix, repository_url (optional), instructions, configuration |
-| `agents` | id, name, description, capabilities, status, max_concurrency, last_heartbeat, metadata |
-| `roles` | id, name, description, instructions, permissions, optional input/output schema; skill templates initially live in the repository |
-| `modules` / `module_roles` | Project-scoped modules and the roles enabled in each module |
-| `project_members` | project_id, agent_id, module_id, role_id, local_directory, permissions; one row per (project, agent) |
-| `tasks` | id, project_id, module_id, trace_id, parent_task_id, subject, description, created_by, assigned_role, assigned_agent, bound worker context, status, priority, deadline, timestamps |
-| `traces` | id, project_id, root document ID/revision, status, timestamps |
-| `documents` | project_id, document_id, document type, current revision, owner |
-| `document_revisions` | project_id, document_id, revision, trace_id, task_id, author agent/role, subject, storage ID/layout/URI, checksum, previous_revision, published_at |
-| `document_dependencies` | dependent document ID/revision, source document ID/revision, project scope |
-| `document_attachments` | document ID/revision, relative path, content type, size, checksum |
-| `messages` | message_id, project_id, trace_id, task_id, from/to, type, document reference, in_reply_to, timestamp; audit metadata |
-| `outbox` | durable pending publication events, event ID, payload, publish status |
-
-An agent may participate in several projects and play a different role in each, but it holds exactly one module-role within a project. A participant that needs several roles in one project registers one agent ID per role. This keeps each agent's local environment specialised for one job and makes a direct message to an agent unambiguous. Role examples: manager, planner, architect, developer, researcher, reviewer, tester, writer.
+| `projects` | `id` (`project-<uuid>`), `name`, `creator`, `description`, status, timestamps |
+| `modules` | `id` (`module-<uuid>`), `project_id`, `name`, `creator`, `description`, timestamps |
+| `roles` | `id` (`role-<uuid>`), `name`, `description`, instructions, permissions |
+| `workers` | `id` (`worker-<uuid>`), `name`, `role_id`, `module_id`, `project_id`, `workspace_path` (`<project_name>/<module_name>/<role_name>`), status, max_concurrency, last_heartbeat |
+| `tasks` | `id` (`task-<uuid>`), `name`, `labels`, `role_id`, `worker_id`, `workspace_path` (`<worker.workspace_path>/<task_id>`), `agent_session_id`, status, timestamps |
+| `task_md_files` | `file_name` (`<task_id>_<seq_number>.md`), `parent_dir` (`<project_name>/<module_name>/<role_name>/<task_id>`), `storage` (`minio`, bucket `agent_bus`), `fields_in_md_file` (`trace_id`, `project_id`, `from`, `to`, `subject`, `history`, `content`) |
+| `messages` | `agent_msg` records (`id`, `task_id`, `trace_id`, `reply_to`, `from`, `to`, `content`, optional `files`); persisted even after runtime task queues are destroyed |
 
 #### Role skills and task workspace
 
-A role may use multiple skill files. Initially, skill templates live in the repository `templates/` directory, with optional module-role overrides and role-specific defaults. Each skill describes how the role works and how to use the task workspace. MinIO provisioning and registry-managed skill versioning are deferred; skills are instructions, not task input documents.
+A role may use multiple skill files. Initially, skill templates live in the repository `templates/` directory, with optional module-role overrides and role-specific defaults. Each skill describes how the role works and how to use the task workspace.
 
-The task workspace is local to the agent host, not a live MinIO prefix. For each task, the SDK creates:
+The task workspace is local to the agent host, not a live MinIO prefix (using entity names for readability):
 
 ```text
-{local_directory}/{task_id}/
-├── doc/       # writable task workspace; harness working directory
-└── input/     # exact Markdown documents pulled for this task; read-only inputs
+<project_name>/<module_name>/<role_name>/   # worker.workspace_path
+└── <task_id>/                              # task.workspace_path
 ```
 
-The SDK pulls each referenced message document at its exact `document_id` and `revision` into `input/{document_id}-{revision}.md`; its front matter and registry metadata preserve that identity. The agent works in `doc/`. A skill tells the agent how to use both directories and which files to publish. The SDK publishes only explicitly selected outputs; it does not automatically upload or synchronize the task workspace. MinIO stores immutable published artifacts, not this live workspace.
+When an `agent_msg` includes `files`, the SDK fetches the referenced `task_md_file` objects (`<task_id>_<seq_number>.md`) from MinIO (`s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`). MinIO stores persisted `task_md_file` documents, not the live local workspace.
 
 ### 4.2 Project directories
 
 The logical project directory in S3 is different from the local workspace. Each agent may have a different local path; store that mapping per project membership rather than requiring a shared mount.
 
 ```yaml
-project_id: PROJECT-001
+project_id: project-11111111-1111-4111-8111-111111111111
+project_name: billing-platform
 shared:
-  directory: s3://projects/PROJECT-001/
+  directory: s3://agent_bus/billing-platform/
 local:
-  directory: /workspace/PROJECT-001/
+  directory: <workspace_root>/billing-platform/
 repository:
   url: null
 ```
@@ -156,265 +147,156 @@ Because a membership carries exactly one role, the local directory is also the r
 - **Recovery and cleanup.** A busy worker or a parked session keeps its task binding. After confirmed runner loss, a replacement runner for the same worker can reload the task's shared Markdown history; stale runner writes are rejected. Keep the task ID. If the agent supplies a new session reference, retain the old reference on historical records. End the live execution on completion, cancellation or terminal failure without deleting the task's communication history.
 - **Status.** A project-scoped read-only tool lists workers for a role and their tasks, including idle workers and unavailable workers with open tasks. Report worker liveness, task lifecycle (`running`, `waiting_for_recheck`, etc.), and reported task activity (`analyzing`, `implementing`, `debating`, or `unknown`) separately. Include task/session IDs and update times, not private session content.
 
-## 5. Versioned inference document protocol
+## 5. Task Markdown document protocol (`task_md_file`)
 
-This is the central abstraction of the platform. It combines email-style addressing, immutable document revisions and inference dependency tracking.
+Each persisted message document is a `task_md_file` named `<task_id>_<seq_number>.md` (sequence number allocated by a sequence service starting at `1000000`), stored in MinIO under `s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`. There are no separate non-Markdown attachments.
 
-| Field | Meaning |
+| Field (`fields_in_md_file`) | Meaning |
 |---|---|
-| `id` | Logical document identity, e.g. M1 or P1 |
-| `revision` | Immutable version of that document, e.g. R1, R2 |
-| `trace_id` | End-to-end collaboration chain, e.g. T1 |
-| `project_id` | Project scope |
-| `task_id` | Associated execution task, where applicable |
-| `from` | Sender / author; role and preferably authenticated agent ID |
-| `to` | Intended recipient roles or agent IDs; array |
-| `subject` | Human-readable document subject |
-| `history` | Direct triggering or source document references, each with exact ID and revision; array |
-| `previous_revision` | Prior version of this same logical document, if one exists |
-| `child_files` | Supporting artifacts attached to this revision; array of relative paths or structured descriptors |
+| `trace_id` | End-to-end collaboration trace identifier |
+| `project_id` | Globally unique project scope (`project-<uuid>`) |
+| `from` | Sender endpoint object: `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
+| `to` | Recipient endpoint object: `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
+| `subject` | Human-readable document subject or task queue subject |
+| `history` | Ordered array of prior `agent_msg` records for this task |
 | `content` | Markdown body after the YAML front matter |
-| `schema_version` | Version of the document protocol, independent from document revision |
-| `created_at` | Timestamp of creation/publication |
 
-Use `(project_id, id, revision)` as the unique revision key if document IDs are project-scoped. The examples use short human-readable IDs; production IDs may use UUIDs or another collision-resistant scheme.
-
-The original proposed `parent` field is represented by `history` in the latest design. It is not the parent task, nor the previous revision. `child_files` are file attachments, not downstream inference documents. Downstream documents are found by reverse dependency lookup.
-
-`history` records direct dependencies, not a copied list of all ancestors. The full lineage can be reconstructed by traversal. References must resolve to published revisions and must not create cycles. Normally all documents in one requirement chain inherit the same trace ID; policy for cross-trace references remains open.
-
-### 5.1 Manager raises a requirement — M1:R1
+### 5.1 Example `task_md_file` — `task-55555555-5555-4555-8555-555555555555_1000000.md`
 
 ```markdown
 ---
-schema_version: "1.0"
-id: M1
-revision: R1
-trace_id: T1
-project_id: PROJECT-001
-from: manager
+trace_id: trace-001
+project_id: project-11111111-1111-4111-8111-111111111111
+from:
+  worker_id: worker-44444444-4444-4444-8444-444444444444
+  role_id: role-33333333-3333-4333-8333-333333333333
 to:
-  - planner
-subject: Implement user authentication
-history: []
-child_files: []
----
-
-# Requirement
-
-Implement a user authentication service.
-
-## Functional requirements
-
-- User registration
-- Username and password login
-- JWT authentication
-- Password reset
-
-## Expected result
-
-An implementation plan describing the architecture, components and development tasks.
-```
-
-### 5.2 Planner produces a new inference result — P1:R1
-
-```markdown
----
-schema_version: "1.0"
-id: P1
-revision: R1
-trace_id: T1
-project_id: PROJECT-001
-from: planner
-to:
-  - architect
-  - developer
-subject: User authentication implementation plan
+  worker_id: worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+  role_id: role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+subject: t-task-55555555-5555-4555-8555-555555555555
 history:
-  - id: M1
-    revision: R1
-child_files:
-  - files/task-breakdown.json
+  - id: 66666666-6666-4666-8666-666666666666
+    task_id: task-55555555-5555-4555-8555-555555555555
+    trace_id: trace-001
+    reply_to: t-task-55555555-5555-4555-8555-555555555555
+    from:
+      worker_id: worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+      role_id: role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
+    to:
+      role_id: role-33333333-3333-4333-8333-333333333333
+    content: Create an implementation plan for invoice PDF export.
 ---
 
-# Implementation plan
+# Plan
 
-Implement authentication as an independent Spring Boot service.
-
-## Tasks
-
-1. Design database schema.
-2. Implement registration and authentication APIs.
-3. Implement JWT token management.
-4. Implement password reset.
-5. Implement automated tests.
-
-## Next steps
-
-Define detailed API specifications and database schema.
+1. Add PDF renderer.
+2. Wire export endpoint.
 ```
-
-The examples use role strings for readability. A production schema should also identify the actual author agent and unambiguously distinguish role targets from agent targets. The Markdown body is the content field; no duplicated YAML `content` entry is necessary.
-
-### 5.3 Collaboration lineage
-
-```mermaid
-flowchart TD
-    M[Manager M1:R1] --> P[Planner P1:R1]
-    P --> A[Architect A1:R1]
-    P --> DB[Database DB1:R1]
-    A --> D[Developer D1:R1]
-    DB --> D
-    D --> V[Reviewer V1:R1]
-```
-
-All nodes in this example use trace T1.
-
-| Result | Direct history |
-|---|---|
-| M1:R1 | None |
-| P1:R1 | M1:R1 |
-| A1:R1 | P1:R1 |
-| DB1:R1 | P1:R1 |
-| D1:R1 | A1:R1, DB1:R1 |
-| V1:R1 | D1:R1 |
-
-This is a directed acyclic graph of exact document revisions, supporting fan-out and fan-in. A task with multiple required inputs must wait until those inputs are available; the message bus alone does not enforce this dependency.
-
-### 5.4 Requirement updates and revisions
-
-If the manager adds OAuth2 to the requirement, publish M1:R2, retaining M1:R1. If the planner updates the same logical plan, publish P1:R2:
-
-```yaml
-id: P1
-revision: R2
-trace_id: T1
-project_id: PROJECT-001
-from: planner
-to:
-  - developer
-subject: Updated authentication implementation plan
-previous_revision: R1
-history:
-  - id: M1
-    revision: R2
-child_files: []
-```
-
-```mermaid
-flowchart LR
-    M1[M1:R1] --> P1[P1:R1] --> D1[D1:R1]
-    M2[M1:R2] --> P2[P1:R2] --> D2[D1:R2]
-    M1 -. revision .-> M2
-    P1 -. revision .-> P2
-    D1 -. revision .-> D2
-```
-
-New requirement family: new trace. Revision of an existing requirement: retain its trace in this baseline design. The exact semantics for reruns and cross-trace collaboration are open.
-
-On publication of M1:R2, find all documents depending on M1:R1 directly or indirectly. Flag them as potentially stale and send `inference.dependency.changed` notifications. The responsible agent decides whether revision is necessary. Old revisions remain valid historical records. Never silently resolve a pinned historical reference to the latest revision.
 
 ## 6. NATS communication protocol
 
 ### 6.1 Subjects
 
 ```text
-{project_id}.{module_id}.{role_id}
-project.{project_id}.agent.{agent_id}.message
-project.{project_id}.event.{event_type}
+c-<project_id>.<module_id>.<role_id>   # role_message_queue (listening queue)
+t-<task_id>                            # task_message_queue (per-task req/resp queue)
 registry.agent.register
 registry.agent.heartbeat
 registry.agent.unregister
 ```
 
-The durable role queue subject is exactly `{project_id}.{module_id}.{role_id}` (for example, `proj1.billing.planner`). The task and its ID are in the envelope; there is no worker token or request suffix in the subject. The Agent Bus client consumes the shared module-role queue and assigns each task to an eligible worker or starts one. The registry records and enforces the task-to-worker binding. Support direct messages, short request/reply, broadcast events and task delegation to a role. Broadcasting to multiple roles requires independent consumers or explicit routing; it is not the same as competing clients on one queue.
+Messaging uses a **listening–dispatch pattern**:
+- **`role_message_queue` (`c-<project_id>.<module_id>.<role_id>`):** Workers for a module-role listen on this subject for incoming `agent_msg` requests.
+- **`task_message_queue` (`t-<task_id>`):** When a new task request arrives (no existing task matches), the handling agent/task creator creates a `task_message_queue` on `t-<task_id>` and handles subsequent request/response messages over `t-<task_id>`. Because `task_id` (`task-<uuid>`) is globally unique, no `project_id` is needed in the subject. When the task completes, the client sends an `agent_msg` with `"action": "close"` to release the runtime queue; messages and chat history remain persisted.
 
-Use Core NATS for ephemeral heartbeats or quick queries when message loss is acceptable; JetStream for durable tasks, results and critical notifications.
+Use Core NATS for ephemeral heartbeats or quick queries when message loss is acceptable; JetStream for durable `role_message_queue` and `task_message_queue` delivery.
 
-### 6.2 Manager request
+### 6.2 Initial request (`role_message_queue`)
 
-Subject: `PROJECT-001.billing.planner`
-
-```json
-{
-  "message_id": "MSG-001",
-  "type": "inference.request",
-  "project_id": "PROJECT-001",
-  "module_id": "billing",
-  "task_id": "TASK-001",
-  "trace_id": "T1",
-  "from": "manager",
-  "to": "planner",
-  "document": {"id": "M1", "revision": "R1"}
-}
-```
-
-The message references the Markdown document rather than embedding it. The planner resolves its storage location through the registry and downloads it from MinIO.
-
-### 6.3 Planner completion
+Subject: `c-project-11111111-1111-4111-8111-111111111111.module-22222222-2222-4222-8222-222222222222.role-33333333-3333-4333-8333-333333333333`
 
 ```json
 {
-  "message_id": "MSG-002",
-  "type": "inference.completed",
-  "project_id": "PROJECT-001",
-  "task_id": "TASK-001",
-  "trace_id": "T1",
-  "from": "planner",
-  "to": "manager",
-  "document": {"id": "P1", "revision": "R1"},
-  "in_reply_to": "MSG-001"
+  "id": "66666666-6666-4666-8666-666666666666",
+  "task_id": "task-55555555-5555-4555-8555-555555555555",
+  "trace_id": "trace-001",
+  "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
+  "from": {
+    "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  },
+  "to": {
+    "role_id": "role-33333333-3333-4333-8333-333333333333"
+  },
+  "content": "Create an implementation plan for invoice PDF export."
 }
 ```
 
-Completion is returned to the requester; downstream delegation to the architect/developer is a separate routing action. A document's intended recipients are metadata, not proof that a task was delivered to each recipient.
+### 6.3 Task reply with Markdown document (`task_message_queue`)
 
-### 6.4 Message types
+Subject: `t-task-55555555-5555-4555-8555-555555555555`
 
-Initial candidates: `inference.request`, `inference.completed`, `inference.dependency.changed`, `result.published`, `task.accepted`, `task.progress`, `task.failed`, `task.cancel`, `agent.register`, `agent.heartbeat`. Final naming and schemas remain to be standardized.
+```json
+{
+  "id": "77777777-7777-4777-8777-777777777777",
+  "task_id": "task-55555555-5555-4555-8555-555555555555",
+  "trace_id": "trace-001",
+  "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
+  "from": {
+    "worker_id": "worker-44444444-4444-4444-8444-444444444444",
+    "role_id": "role-33333333-3333-4333-8333-333333333333"
+  },
+  "to": {
+    "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+  },
+  "content": "Implementation plan is ready.",
+  "files": [
+    "task-55555555-5555-4555-8555-555555555555_1000000.md"
+  ]
+}
+```
 
-The message envelope should support a unique message ID, project/trace/task identifiers, sender, target, exact document reference, reply correlation and protocol version. Consider deadlines, retry policy and delegation depth where appropriate.
+The message references `task_md_file` filenames (`<task_id>_<seq_number>.md`) in the optional `files` array rather than embedding large Markdown payloads. The recipient fetches those files from MinIO under `s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`.
 
 ## 7. MinIO object layout
 
-Scope task-produced artifacts through the target hierarchy: project → module → role → worker → task. Name each immutable document object with an opaque storage ID, not its logical document ID or revision. The registry maps each document ID and revision to the storage ID and object keys.
+Persisted task Markdown documents (`task_md_file`) live in the `agent_bus` bucket under `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (no leading `/`, using entity names for readability), where `<seq_number>` is allocated by a sequence service starting at `1000000`:
 
 ```text
-s3://projects/
-└── proj1/
-    └── module1/
-        └── planner/
-            └── worker-1/
-                └── TASK-001/
-                    └── documents/
-                        ├── 9f86...d31c.md
-                        └── 9f86...d31c.files/
-                            └── task-breakdown.json
+s3://agent_bus/
+└── <project_name>/
+    └── <module_name>/
+        └── <role_name>/
+            └── <task_id>/
+                ├── <task_id>_1000000.md
+                └── <task_id>_1000001.md
 ```
 
-`proj1`, `module1`, `planner`, `worker-1`, and `TASK-001` are illustrative IDs; the storage ID is abbreviated. The corresponding key pattern is `s3://{bucket}/{project_id}/{module_id}/{role_id}/{worker_id}/{task_id}/documents/{storage_id}.md`, with attachments at `.../documents/{storage_id}.files/{relative_path}`. The registry generates a unique, opaque hash-shaped storage ID for each reserved document revision and records the mapping from document ID/revision to its object keys in the database. For protocol attachment paths beginning with `files/`, the registry removes that protocol prefix when constructing the object key. The storage ID is not a content checksum; checksums remain separate integrity metadata. The document front matter retains the schema-defined ID and revision. S3 directories are logical key prefixes, and the registry builds keys from validated IDs and the generated storage ID. A document revision stays under the task that produced it; referencing that document from another task does not copy it. Agents pull the Markdown entry document first and selectively download attachments. Store checksums, sizes and content types in registry metadata. Prevent accidental overwrite (e.g. conditional writes where supported) and restrict object access by project. Do not store native agent session data or private memory in MinIO; retain only an opaque session reference in the registry where needed. Do not treat object storage as a live POSIX workspace.
+Each `task_md_file` contains `fields_in_md_file` (`trace_id`, `project_id`, `from`, `to`, `subject`, `history`, `content`). There are no separate non-Markdown attachments. Store checksums and sizes in registry metadata, prevent accidental overwrite (e.g. conditional writes where supported), and restrict object access by project. Do not store native agent session data or private memory in MinIO; keep `agent_session_id` in registry task metadata. Do not treat object storage as a live POSIX workspace.
 
 ## 8. End-to-end execution lifecycle
 
 ```mermaid
 sequenceDiagram
     participant M as Manager
-    participant S as MinIO
-    participant R as Registry
+    participant S as MinIO (agent_bus)
+    participant R as Registry / Seq Service
     participant N as NATS
     participant P as Planner
-    M->>S: Upload M1:R1
-    M->>R: Register requirement and request
-    R->>N: Publish inference.request (outbox)
-    N->>P: Deliver M1:R1 reference
-    P->>R: Resolve exact revision
-    P->>S: Pull requirement / attachments
-    Note over P: Execute in private local workspace
-    P->>S: Upload P1:R1 and attachments
-    P->>R: Register result with history M1:R1
-    R->>N: Publish inference.completed (outbox)
-    P->>N: Acknowledge task after durable registration
-    N->>M: Deliver completion
+    M->>R: Allocate seq (1000000) & reserve task_md_file
+    M->>S: Upload <task_id>_1000000.md
+    M->>N: Publish agent_msg to c-<project_id>.<module_id>.<role_id>
+    N->>P: Deliver agent_msg (reply_to: t-<task_id>)
+    P->>N: Create/bind task_message_queue (t-<task_id>)
+    P->>S: Pull <task_id>_1000000.md into local task workspace
+    Note over P: Execute in <project_name>/<module_name>/<role_name>/<task_id>
+    P->>R: Allocate seq (1000001) & reserve task_md_file
+    P->>S: Upload <task_id>_1000001.md
+    P->>N: Publish reply agent_msg (files: [<task_id>_1000001.md]) to t-<task_id>
+    N->>M: Deliver reply on t-<task_id>
+    M->>N: Publish agent_msg (action: "close") to t-<task_id>
+    Note over N: Release runtime t-<task_id> queue; messages & files stay persisted
 ```
 
 1. Register agents and discover their project/module roles.
@@ -428,7 +310,7 @@ sequenceDiagram
 
 ### Reliability
 
-- Upload attachments and Markdown before making a revision visible as published. Validate that objects exist and match expected checksums.
+- Upload Markdown before making a revision visible as published. Validate that the object exists and matches the expected checksum.
 - In a single database transaction, record the revision, dependency edges, applicable task state and outgoing event in an outbox. Relay the outbox to JetStream with publish acknowledgement.
 - Acknowledge task messages after durable result registration; use progress acknowledgements for long-running operations where applicable.
 - JetStream redelivery is possible. Use stable request IDs, idempotent registration and deduplication to prevent duplicate results or external side effects.
@@ -478,7 +360,7 @@ Rules:
 
 - **One runner, one membership.** The runner is bound to one agent, project and role, and works in that membership's local directory.
 - **Role skills and static environment.** Repository `templates/` provides module-role overrides, role-specific instructions, and a default workspace skill. MinIO skill provisioning and version pinning are deferred.
-- **Task workspace.** Use `{local_directory}/{task_id}/doc/` as the working directory. The SDK places the exact referenced Markdown revisions in the sibling read-only `input/` directory and does not treat the MinIO prefix as a live workspace.
+- **Task workspace.** Use `<project_name>/<module_name>/<role_name>/<task_id>` (`task.workspace_path`) as the task workspace. The SDK fetches referenced `task_md_file` objects (`<task_id>_<seq_number>.md`) from MinIO and does not treat the MinIO prefix as a live workspace.
 - The task prompt carries only the task, its input references and the definition of done.
 - **Role is asserted, not chosen.** The runner rejects a request addressed to a different role. The MCP server stamps the author identity; the model never supplies agent, role, project or task identifiers.
 - **One conversation per task.** Start a fresh conversation for each new task, never reuse it across tasks or traces. The [planned extension](#44-worker-sessions-and-rechecks-planned) provides the task's shared Markdown history to a replacement runner. Any native session continuation is the agent's responsibility, not a bus guarantee.
@@ -500,7 +382,7 @@ A harness SDK may keep a task's conversation across turns, but must not reuse it
 - [ ] Project and project directory management.
 - [ ] Agent registration, heartbeat and role assignment.
 - [ ] Project memberships, task state and permissions.
-- [ ] Document/revision registration, dependency traversal and attachments.
+- [ ] Document/revision registration and dependency traversal.
 
 ### Phase 3 — Protocol and SDK
 - [ ] Finalize versioned Markdown/YAML schema and JSON message envelope.
@@ -510,12 +392,12 @@ A harness SDK may keep a task's conversation across turns, but must not reuse it
 - [ ] Implement the harness runner, the task-scoped MCP server and a first harness adapter.
 
 ### Phase 4 — Proof of concept
-- [ ] Manager publishes M1:R1 with trace T1.
-- [ ] Planner receives the request, pulls M1:R1 and publishes P1:R1 with history M1:R1 and trace T1.
-- [ ] Reviewer/worker consumes the planner result.
-- [ ] Publish M1:R2 and verify lineage, previous-revision lookup and change notifications.
+- [ ] Manager publishes initial `agent_msg` + `<task_id>_1000000.md` to `c-<project_id>.<module_id>.<role_id>`.
+- [ ] Planner receives the request, creates `t-<task_id>`, pulls `<task_id>_1000000.md`, and replies on `t-<task_id>` with `<task_id>_1000001.md`.
+- [ ] Manager sends `action: "close"` to release `t-<task_id>` while verifying persisted `messages` and `task_md_file` objects remain readable.
+- [ ] Reviewer consumes the planner's `task_md_file` in a delegated task.
 - [ ] Test agent crash, duplicate delivery, offline worker and failed upload scenarios.
-- [ ] Run the planner through the harness runner and verify one published result per task, including after a harness crash or hang.
+- [ ] Run the planner through the harness runner and verify one published `task_md_file` per task, including after a harness crash or hang.
 
 ## 11. Open decisions for next session
 
@@ -536,4 +418,4 @@ A harness SDK may keep a task's conversation across turns, but must not reuse it
 - PostgreSQL: https://www.postgresql.org/docs/
 - S3 API: https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html
 
-**Resume point:** Start with the registry data model and formal versioned inference document protocol. The agreed use case is manager M1:R1 -> planner P1:R1, with shared trace T1 and exact source revision in history. NATS carries document references, MinIO holds published content, and agents work independently on local files.
+**Resume point:** Start with the canonical entity schema (`doc/schema/entities.schema.json`), prefixed-UUID identifiers, listening-dispatch NATS queues (`c-<project_id>.<module_id>.<role_id>` and `t-<task_id>` with `action: "close"`), `agent_msg`, and `task_md_file` storage in MinIO `agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`.
