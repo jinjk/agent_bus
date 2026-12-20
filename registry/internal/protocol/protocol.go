@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -53,7 +54,7 @@ func init() {
 	wrappers := map[string]string{
 		"agent_msg":           `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"` + baseID + `#/$defs/agent_msg"}`,
 		"task_md_file":        `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"` + baseID + `#/$defs/task_md_file"}`,
-		"task_md_file_fields": `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"` + baseID + `#/$defs/task_md_file/properties/fields_in_md_file"}`,
+		"task_md_file_fields": `{"$schema":"https://json-schema.org/draft/2020-12/schema","$ref":"` + baseID + `#/$defs/task_md_fields"}`,
 	}
 	compiled = map[string]*jsonschema.Schema{}
 	for name, doc := range wrappers {
@@ -165,12 +166,28 @@ func Parse(data []byte) (map[string]any, []byte, error) {
 		return nil, nil, fmt.Errorf("UnsafeYAML")
 	}
 	body := data[end+5:]
-	// Inject body as "content" when validating fields_in_md_file if not explicitly in front matter.
-	if _, hasContent := m["content"]; !hasContent {
-		m["content"] = string(body)
+	if _, exists := m["content"]; exists {
+		return nil, nil, fmt.Errorf("InvalidDocument: content belongs in the body")
 	}
+	m["content"] = string(body)
 	if err := Validate("task_md_file_fields", m); err != nil {
 		return nil, nil, fmt.Errorf("InvalidDocument: %w", err)
+	}
+	if task, ok := m["task_id"].(string); ok {
+		var previous time.Time
+		for _, item := range m["history"].([]any) {
+			msg := item.(map[string]any)
+			if msg["task_id"] != task {
+				return nil, nil, fmt.Errorf("InvalidDocument: unrelated history")
+			}
+			if raw, ok := msg["created_at"].(string); ok {
+				stamp, err := time.Parse(time.RFC3339Nano, raw)
+				if err != nil || stamp.Before(previous) {
+					return nil, nil, fmt.Errorf("InvalidDocument: unordered history")
+				}
+				previous = stamp
+			}
+		}
 	}
 	return m, body, nil
 }

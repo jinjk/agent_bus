@@ -4,28 +4,21 @@ import os
 import pytest
 from agentbus import Agent
 
-from examples.poc.demo import ROOT, demo_config, wait_task
+from examples.poc.demo import MODULE, PLANNER, demo_config, wait_task
 
 pytestmark = [
     pytest.mark.asyncio,
     pytest.mark.skipif(
         os.getenv("AGENTBUS_OUTAGE_TEST") != "1",
-        reason="requires exclusive use of the local test stack",
+        reason="set AGENTBUS_OUTAGE_TEST=1 to enable the NATS outage test",
     ),
 ]
 
 
 async def compose(*args):
-    command = await asyncio.create_subprocess_exec(
-        "docker",
-        "compose",
-        "--env-file",
-        "deploy/.env",
-        "-f",
-        "deploy/docker-compose.yml",
-        *args,
-        cwd=ROOT,
-    )
+    from scripts.testenv import COMPOSE, compose_env
+
+    command = await asyncio.create_subprocess_exec(*COMPOSE, *args, env=compose_env())
     assert await command.wait() == 0
 
 
@@ -36,33 +29,35 @@ async def test_outbox_recovers_after_nats_stops():
     ):
         await compose("stop", "nats")
         try:
-            document = await manager.create_requirement(
-                "NATS outage", "Saved while delivery is unavailable."
-            )
-            queued = await manager.delegate(
-                trace_id=document.metadata["trace_id"],
-                assigned_agent="planner-2",
-                subject="Drain the outbox",
-                inputs=[document.ref],
+            queued = await manager.create_task(
+                name="Drain the outbox", module_id=MODULE, role_id=PLANNER,
             )
             assert queued["status"] == "pending"
-            assert (await manager.get_document(document.ref)).ref == document.ref
+            member = await manager.membership()
+            document = await manager.publish_task_md_file(
+                queued["id"], trace_id=queued["trace_id"],
+                from_endpoint={"role_id": member["role_id"], "worker_id": member["worker_id"]},
+                to_endpoint={"role_id": PLANNER}, subject="NATS outage",
+                content="Saved while delivery is unavailable.",
+            )
+            source = await manager.get_task_md_file(queued["id"], document["file_name"])
+            assert source.body == "Saved while delivery is unavailable."
         finally:
             await compose("up", "-d", "--wait", "nats")
 
-        @planner.task("planner")
+        @planner.task(PLANNER)
         async def handler(task):
+            assert (await task.pull_file()).file_name == source.file_name
             await task.publish_result(
                 subject="Delivered after reconnect",
-                content="The queued request survived.",
+                content="The queued request survived.", final=True,
             )
 
         worker = asyncio.create_task(planner.run())
         try:
             completed = await wait_task(manager, queued["task_id"], timeout=35)
-            assert (await manager.get_document(completed["result"])).metadata[
-                "history"
-            ] == [document.ref]
+            result = await manager.get_task_md_file(queued["id"], completed["result_file_name"])
+            assert result.metadata.history[0].id == queued["dispatch_message_id"]
             assert completed["attempt_count"] == 1
         finally:
             worker.cancel()

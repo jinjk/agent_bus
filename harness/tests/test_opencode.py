@@ -86,7 +86,7 @@ async def test_native_opencode_talks_to_task_mcp(tmp_path):
 
     async def publish_result(**result):
         published.append(result)
-        return SimpleNamespace(ref={"id": "P1", "revision": "R1"})
+        return {"file_name": "result.md"}
 
     async def generate(request: Request):
         body = await request.json()
@@ -157,6 +157,7 @@ async def test_native_opencode_talks_to_task_mcp(tmp_path):
             input_dir=tmp_path / "input",
             skill="Role instructions",
             skills=[],
+            files=[],
             agent=SimpleNamespace(request=get_state),
             path="/tasks/TASK-1",
             publish_result=publish_result,
@@ -183,7 +184,7 @@ async def test_native_opencode_talks_to_task_mcp(tmp_path):
     assert requests[0][0] == "Bearer test-key"
     assert requests[0][1]["model"] == "org/smoke-test"
     assert published == [
-        {"subject": "Smoke result", "content": b"# Smoke result\n", "recipients": None}
+        {"subject": "Smoke result", "content": b"# Smoke result\n", "final": True}
     ]
     tool_messages = [
         message for message in requests[1][1]["messages"] if message["role"] == "tool"

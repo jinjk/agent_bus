@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 import json
 import re
 import unicodedata
@@ -44,24 +45,36 @@ _entities_schema = json.loads(_root.joinpath("entities.schema.json").read_text()
 _base_id = _entities_schema["$id"]
 _registry = Registry().with_resource(_base_id, Resource.from_contents(_entities_schema))
 
+_formats = FormatChecker()
+
+
+@_formats.checks("date-time", raises=ValueError)
+def _valid_timestamp(value: object) -> bool:
+    if not isinstance(value, str):
+        return True
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2})", value):
+        return False
+    return datetime.fromisoformat(value.upper().replace("Z", "+00:00")).tzinfo is not None
+
+
 validators = {
     "agent_msg": Draft202012Validator(
         {"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": f"{_base_id}#/$defs/agent_msg"},
         registry=_registry,
-        format_checker=FormatChecker(),
+        format_checker=_formats,
     ),
     "task_md_file": Draft202012Validator(
         {"$schema": "https://json-schema.org/draft/2020-12/schema", "$ref": f"{_base_id}#/$defs/task_md_file"},
         registry=_registry,
-        format_checker=FormatChecker(),
+        format_checker=_formats,
     ),
     "task_md_file_fields": Draft202012Validator(
         {
             "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "$ref": f"{_base_id}#/$defs/task_md_file/properties/fields_in_md_file",
+            "$ref": f"{_base_id}#/$defs/task_md_fields",
         },
         registry=_registry,
-        format_checker=FormatChecker(),
+        format_checker=_formats,
     ),
 }
 
@@ -154,10 +167,21 @@ def parse_document(data: bytes) -> tuple[TaskMdFields, bytes]:
     except (yaml.YAMLError, UnicodeError, RecursionError) as exc:
         raise ProtocolError("UnsafeYAML", "invalid YAML") from exc
     body = data[end + 5 :]
-    if "content" not in metadata:
-        metadata["content"] = body.decode("utf-8")
+    if "content" in metadata:
+        raise ProtocolError("InvalidDocument", "content belongs in the body")
     try:
+        metadata["content"] = body.decode("utf-8")
         validators["task_md_file_fields"].validate(metadata)
+        if "task_id" in metadata:
+            previous = None
+            for msg in metadata["history"]:
+                if msg["task_id"] != metadata["task_id"]:
+                    raise ValueError("unrelated history")
+                if "created_at" in msg:
+                    stamp = datetime.fromisoformat(msg["created_at"].upper().replace("Z", "+00:00"))
+                    if previous and stamp < previous:
+                        raise ValueError("unordered history")
+                    previous = stamp
     except Exception as exc:
         raise ProtocolError("InvalidDocument", str(exc)) from exc
     return TaskMdFields.model_validate(metadata), body

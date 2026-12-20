@@ -1,11 +1,12 @@
 # NATS delivery
 
-| Stream | Subject | Recipient |
-|---|---|---|
-| `TASKS` | `<project>.<module>.<role>` | One eligible local worker context on the shared module-role pull consumer |
-| `DIRECT` | `project.<project>.agent.<agent>.message` | The agent's dedicated pull consumer |
-| `EVENTS` | `project.<project>.event.>` | Independent observers |
+| Stream | Stored address | Published subject | Stream filter |
+|---|---|---|---|
+| ROLE_QUEUES | `c-<project>.<module>.<role>` | `c.<project>.<module>.<role>` | `c.*.*.*` |
+| TASK_QUEUES | `t-<task>` | `t.<task>` | `t.*` |
 
-The registry writes messages and outbox rows in the same transaction as the state change. The relay publishes a committed row, waits for a JetStream acknowledgement, and marks the row delivered. The message's ID is also the JetStream deduplication key. Task retries emit a new delivery while keeping the underlying task and request identifiers stable. Use the registry's task state to determine whether a delivery still applies. The legacy `project.<project>.role.<role>.request` subject remains in the stream during migration.
+IDs include their entity prefixes. NATS wildcards match whole tokens. The registry translates the leading separator at the transport boundary and retains logical addresses in JSON, history and the outbox.
 
-Agents receive permissions for specific consumer API subjects. Workers get the exact durable names from their membership response. Durable consumers are scoped by project, module, and role; workers sharing the same module-role queue use the same pull consumer. The bundled demo retains its existing direct-message durable. Heartbeat identity is verified through the REST endpoint in the current SDK. See [deployment notes](../README.md) for user provisioning.
+Only the registry publishes task traffic. Workers pull, inspect and acknowledge their shared role consumer using its exact name from membership. They subscribe to client inboxes for JetStream responses. The SDK retrieves addressed deliveries and bound resumes through the authenticated registry inbox. See the [delivery design](../../doc/design/05-messaging-nats.md).
+
+Upgrade the registry, workers, NATS permissions and stream configuration together. Drain existing work first. Check existing durable consumer filters before switching. A deployment with old filters may require recreating the affected consumers after draining. Back up stream state and preserve the database and object store. Never reset volumes as part of this upgrade.

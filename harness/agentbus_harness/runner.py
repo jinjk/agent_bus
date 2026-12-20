@@ -71,45 +71,34 @@ class TaskTools:
             self.server.add_tool(tool)
 
     def get_task(self) -> dict[str, Any]:
-        """Read task details, exact inputs, deadline, and the assigned role skills."""
+        """Read the assigned task, immutable input filenames, and role skills."""
         return {
-            key: self.task.task[key]
-            for key in ("module_id", "subject", "description", "inputs", "deadline")
-        } | {"skills": self.task.skills}
+            key: self.task.task.get(key)
+            for key in ("module_id", "subject", "description", "deadline")
+        } | {"skills": self.task.skills, "files": self.task.files}
 
-    def _input(self, doc_id: str, revision: str) -> dict[str, str]:
-        ref = {"id": doc_id, "revision": revision}
-        if ref not in self.task.inputs:
-            raise ToolError("Document is outside the task input set")
-        return ref
-
-    async def pull_document(self, doc_id: str, revision: str) -> dict[str, Any]:
-        """Read a pinned task input as inert text from the read-only input directory."""
-        ref = self._input(doc_id, revision)
+    async def pull_document(self, file_name: str) -> dict[str, Any]:
+        """Read a Markdown file from this task's immutable input snapshot."""
+        if file_name not in self.task.files:
+            raise ToolError("File is outside the task input set")
         try:
-            document = await self.task.pull_document(ref)
+            document = await self.task.pull_file(file_name)
         except RegistryError as exc:
             raise ToolError(exc.code) from None
-        except Exception:
-            raise ToolError("Unable to read the input") from None
-        relative = f"../input/{doc_id}-{revision}.md"
-        path = self.input_dir / f"{doc_id}-{revision}.md"
-        if not path.is_file():
-            raise ToolError("Input revision is not present in the task workspace")
         return {
-            "path": relative,
-            "frontmatter": document.metadata,
+            "path": file_name,
+            "frontmatter": document.metadata.model_dump(
+                by_alias=True, exclude_none=True, exclude={"content"}
+            ),
             "body": document.body,
         }
 
-    async def publish_result(
-        self, subject: str, content_path: str, recipients: list[str] | None = None
-    ) -> dict[str, str]:
-        """Publish a Markdown output from doc/; first result wins."""
+    async def publish_result(self, subject: str, content_path: str) -> dict[str, str]:
+        """Publish the final Markdown output from this task's workspace."""
         async with self.lock:
             state = await self.task.agent.request("GET", self.task.path)
-            if state["result"] is not None:
-                return state["result"]
+            if state.get("result_file_name"):
+                return {"file_name": state["result_file_name"]}
             path = workspace_file(self.root, content_path)
             try:
                 with path.open("rb") as handle:
@@ -117,7 +106,7 @@ class TaskTools:
                 if len(content) > MAX_ENTRY:
                     raise ToolError("Output exceeds 1 MiB")
                 result = await self.task.publish_result(
-                    subject=subject, content=content, recipients=recipients
+                    subject=subject, content=content, final=True
                 )
             except ToolError:
                 raise
@@ -125,7 +114,7 @@ class TaskTools:
                 raise ToolError(exc.code) from None
             except Exception:
                 raise ToolError("Unable to read or publish the output") from None
-            return result.ref
+            return {"file_name": result["file_name"]}
 
     async def report_progress(
         self, note: str, activity: str | None = None
@@ -168,7 +157,7 @@ class TaskTools:
         inbox = await self.task.session_rechecks()
         for item in inbox["items"] or []:
             event = item["envelope"]
-            if event["message_id"] == message_id:
+            if event["id"] == message_id:
                 return await self.task.agent.reply_recheck(
                     event["task_id"], message_id, answer
                 )
@@ -179,16 +168,10 @@ class TaskTools:
         self.failure = (reason[:500], retryable)
         return {"recorded": True}
 
-    async def lineage(
-        self, doc_id: str, revision: str, direction: str = "up"
-    ) -> list[dict]:
-        """Return lineage for a pinned task input."""
-        try:
-            return await self.task.agent.lineage(
-                self._input(doc_id, revision), direction
-            )
-        except RegistryError as exc:
-            raise ToolError(exc.code) from None
+    async def lineage(self, file_name: str) -> list[dict]:
+        """Return the ordered source messages embedded in a task document."""
+        document = await self.pull_document(file_name)
+        return document["frontmatter"]["history"]
 
     @asynccontextmanager
     async def endpoint(self):
@@ -283,6 +266,8 @@ class StubRunner:
             }
 
         await run_harness(task, launch)
+        if not task.parked and not task.final_published:
+            raise RuntimeError("Stub exited without publishing a result")
 
 
 class OpenCodeRunner:

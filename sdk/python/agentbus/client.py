@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import os
 import uuid
+from urllib.parse import urlencode
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -121,6 +122,16 @@ class Agent:
     async def membership(self) -> dict:
         return await self.request("GET", self.prefix + "/members/me")
 
+    async def recheck_inbox(self, session_ref: str | None = None) -> dict:
+        query = "?" + urlencode({"session_ref": session_ref}) if session_ref else ""
+        return await self.request("GET", self.prefix + "/rechecks" + query)
+
+    async def reply_recheck(self, task_id: str, message_id: str, answer: str) -> dict:
+        return await self.request(
+            "POST", f"{self.prefix}/tasks/{task_id}/rechecks/{message_id}/reply",
+            {"answer": answer},
+        )
+
     async def role_status(self, role_id: str, module_id: str) -> dict:
         return await self.request(
             "GET", f"{self.prefix}/modules/{module_id}/roles/{role_id}/status"
@@ -149,6 +160,9 @@ class Agent:
             info["download_url"], info["checksum_sha256"], info["size_bytes"], MAX_ENTRY
         )
         metadata, body = parse_document(entry)
+        if (metadata.task_id not in (None, task_id) or metadata.project_id != self.config.project_id
+                or not file_name.startswith(task_id + "_") or not info["parent_dir"].endswith("/" + task_id)):
+            raise RegistryError(422, "IdentityMismatch")
         return Document(
             file_name=file_name,
             parent_dir=info["parent_dir"],
@@ -167,10 +181,12 @@ class Agent:
         subject: str,
         content: str | bytes,
         history: list[dict[str, Any]] | None = None,
+        final_attempt: int | None = None,
         key: str | None = None,
     ) -> dict[str, Any]:
         stable_key = key or uuid.uuid4().hex
         front = {
+            "task_id": task_id,
             "trace_id": trace_id,
             "project_id": self.config.project_id,
             "from": from_endpoint,
@@ -211,10 +227,13 @@ class Agent:
                 if response.status_code < 500 or retry == 2:
                     raise RegistryError(response.status_code, "UploadFailed", file_name)
             await asyncio.sleep(0.2 * (2**retry))
+        manifest = {"size": size, "sha256": sha, "content_type": "text/markdown; charset=utf-8"}
+        if final_attempt is not None:
+            manifest["final_attempt"] = final_attempt
         return await self.request(
             "POST",
             f"{self.prefix}/tasks/{task_id}/files/{file_name}/publish",
-            {"size": size, "sha256": sha, "content_type": "text/markdown; charset=utf-8"},
+            manifest,
             key=stable_key + ":publish",
         )
 
@@ -229,6 +248,30 @@ class Agent:
         return await self.request(
             "POST", f"{self.prefix}/tasks/{task_id}/messages", payload, key=key
         )
+
+    async def inbox(self, *message_types: str) -> dict[str, Any]:
+        """Unread messages and resumable tasks for this authenticated worker."""
+        query = urlencode([("type", value) for value in message_types])
+        return await self.request("GET", self.prefix + "/inbox" + ("?" + query if query else ""))
+
+    async def acknowledge(self, message_id: str) -> None:
+        await self.request("POST", f"{self.prefix}/inbox/{message_id}/ack", {})
+
+    async def reply(
+        self, message: AgentMsg, content: str, *, reply_to: str | None = None,
+        files: list[str] | None = None, error: bool = False, key: str | None = None,
+    ) -> dict[str, Any]:
+        """The registry looks up the parent's stored route and verifies both endpoints."""
+        payload = {
+            "in_reply_to": message.id,
+            "to": message.from_.model_dump(exclude_none=True),
+            "message_type": "error" if error else "response",
+            "content": content,
+            "reply_to": reply_to or f"t-{message.task_id}",
+        }
+        if files:
+            payload["files"] = files
+        return await self.send_task_message(message.task_id, payload, key=key)
 
     async def close_task(
         self,

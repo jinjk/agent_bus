@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	awscfg "github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -61,7 +62,15 @@ func (s *Store) PutURL(ctx context.Context, key string, o Object) (Upload, error
 		return Upload{}, e
 	}
 	checksum := base64.StdEncoding.EncodeToString(sum)
-	p, e := s.Signer.PresignPutObject(ctx, &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, ContentLength: &o.Size, ContentType: &o.ContentType, ChecksumSHA256: &checksum, IfNoneMatch: aws.String("*")}, func(p *s3.PresignOptions) { p.Expires = 15 * time.Minute })
+	p, e := s.Signer.PresignPutObject(ctx, &s3.PutObjectInput{Bucket: &s.Bucket, Key: &key, ContentLength: &o.Size, ContentType: &o.ContentType, ChecksumSHA256: &checksum, IfNoneMatch: aws.String("*")}, func(p *s3.PresignOptions) {
+		p.Expires = 15 * time.Minute
+		// MinIO checks the uploaded bytes against the signed checksum header.
+		// A checksum hoisted into the query is not enforced on PUT.
+		p.Presigner = v4.NewSigner(func(o *v4.SignerOptions) {
+			o.DisableURIPathEscaping = true
+			o.DisableHeaderHoisting = true
+		})
+	})
 	if e != nil {
 		return Upload{}, e
 	}

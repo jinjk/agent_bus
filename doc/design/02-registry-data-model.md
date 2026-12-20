@@ -6,6 +6,16 @@ Modules belong to a project, and each project membership has one module-role. A 
 
 Role instructions remain in the registry. Initial skill files are repository templates under `templates/`; registry-managed skill references and MinIO provisioning are deferred.
 
+## Durable conversations (migration 010)
+
+A task stores the current dispatch message ID and the latest opaque session reference. Each attempt retains its own session record. A wait batch belongs to a single attempt. Its rows store request order, expected sender, expiry and a unique response ID. The task transition trigger cancels unresolved waits on terminal transitions and marks expired waits. The running-attempt index releases the worker slot when the attempt parks.
+
+Worker-addressed messages have an inbox worker and an optional acknowledgment time. Bound pending tasks can be rediscovered through the dispatch reference. All changes to messages, waits and outgoing deliveries use the project transaction lock. See [delivery and recovery](05-messaging-nats.md).
+
+## Final publication (migration 011)
+
+[`tasks.result_file_name`](../../registry/internal/migrations/011_final_task_file.sql) references a published task Markdown file. An active attempt may designate one file as final in the publication transaction. Earlier intermediate files remain available for review. If the worker loses its lease after publishing the final file, the replacement can complete the retry using that file without rerunning the handler.
+
 ## 1. Conventions
 
 - Primary identifiers are globally unique prefixed UUIDs: `project-<uuid>`, `module-<uuid>`, `role-<uuid>`, `worker-<uuid>`, `task-<uuid>` (see 04 §3).
@@ -28,7 +38,7 @@ projects(
 
 project_details(
   project_id text primary key references projects(id),
-  storage_prefix text not null,                -- logical s3 prefix, e.g. s3://agent_bus/<project>/
+  storage_prefix text not null,                -- logical s3 prefix, e.g. s3://agent-bus/<project>/
   repository_url text null,
   instructions text, configuration jsonb not null default '{}')
   -- configuration keys: max_delegation_depth, max_attempts_default, task_timeout_s,

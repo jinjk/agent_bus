@@ -39,3 +39,15 @@ func TestACLAllowsRoleAndTaskQueues(t *testing.T) {
 		t.Fatal("expected invalid project ID to fail ACL")
 	}
 }
+
+func TestWireSubject(t *testing.T) {
+	for address, want := range map[string]string{
+		RoleQueueSubject(testProject, testModule, testRole): "c." + testProject + "." + testModule + "." + testRole,
+		TaskQueueSubject(testTask):                          "t." + testTask,
+		"t-*":                                               "", "$JS.ACK.fake": "", "": "",
+	} {
+		if got := WireSubject(address); got != want {
+			t.Errorf("%q mapped to %q, want %q", address, got, want)
+		}
+	}
+}

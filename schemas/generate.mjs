@@ -21,7 +21,7 @@ const go =
 fs.writeFileSync(new URL('../registry/internal/protocol/contracts_generated.go', root), go);
 
 // Generate typed Pydantic v2 models matching entities.schema.json.
-const pythonModels = `"""Generated from doc/schema/entities.schema.json by schemas/generate.mjs; do not edit."""
+const pythonBase = `"""Generated from doc/schema/entities.schema.json by schemas/generate.mjs; do not edit."""
 
 from __future__ import annotations
 
@@ -40,90 +40,40 @@ class StrictProtocolModel(BaseModel):
         return getattr(self, "from_" if key == "from" else key, default)
 
 
-class Endpoint(StrictProtocolModel):
-    role_id: str
-    worker_id: str | None = None
-
-
-class AgentMsg(StrictProtocolModel):
-    id: str
-    task_id: str
-    trace_id: str
-    reply_to: str
-    from_: Endpoint = Field(..., alias="from")
-    to: Endpoint
-    content: str
-    action: Literal["close"] | None = None
-    files: list[str] | None = None
-
-
-class RoleMessageQueue(StrictProtocolModel):
-    subject: str
-    message: AgentMsg
-
-
-class TaskMessageQueue(StrictProtocolModel):
-    subject: str
-    message: AgentMsg
-    desc: str | None = None
-
-
-class TaskMdFields(StrictProtocolModel):
-    trace_id: str
-    project_id: str
-    from_: Endpoint = Field(..., alias="from")
-    to: Endpoint
-    subject: str
-    history: list[AgentMsg]
-    content: str
-
-
-class TaskMdFile(StrictProtocolModel):
-    file_name: str
-    parent_dir: str
-    storage: Literal["minio"] = "minio"
-    fields_in_md_file: TaskMdFields
-
-
-class Project(StrictProtocolModel):
-    id: str
-    name: str
-    creator: str
-    description: str
-
-
-class Module(StrictProtocolModel):
-    id: str
-    name: str
-    creator: str
-    description: str
-    project_id: str
-
-
-class Role(StrictProtocolModel):
-    id: str
-    name: str
-    description: str
-
-
-class Worker(StrictProtocolModel):
-    id: str
-    name: str
-    role_id: str
-    module_id: str
-    project_id: str
-    workspace_path: str
-
-
-class Task(StrictProtocolModel):
-    id: str
-    name: str
-    role_id: str
-    worker_id: str
-    workspace_path: str
-    labels: dict[str, str] | None = None
-    agent_session_id: str | None = None
 `;
+const className = name => name.split('_').map(part => part[0].toUpperCase() + part.slice(1)).join('');
+const defs = schema.$defs;
+
+function pythonType(field) {
+  if (field.$ref) {
+    const name = field.$ref.split('/').pop();
+    return defs[name].type === 'object' ? className(name) : pythonType(defs[name]);
+  }
+  if (field.const || field.enum) {
+    return 'Literal[' + (field.enum ?? [field.const]).map(v => JSON.stringify(v)).join(', ') + ']';
+  }
+  if (field.oneOf) return [...new Set(field.oneOf.map(pythonType))].join(' | ');
+  if (field.type === 'array') return 'list[' + pythonType(field.items) + ']';
+  if (field.type === 'object') return 'dict[str, ' + pythonType(field.additionalProperties) + ']';
+  if (field.type === 'string') return 'str';
+  if (field.type === 'integer') return 'int';
+  throw new Error('Unsupported field: ' + JSON.stringify(field));
+}
+
+function model([name, def]) {
+  const fields = Object.entries(def.properties).map(([key, field]) => {
+    const optional = !def.required.includes(key);
+    const alias = key === 'from';
+    const suffix = alias ? ' = Field(..., alias="from")' : optional ? ' | None = None' :
+      field.default !== undefined ? ' = ' + JSON.stringify(field.default) : '';
+    return '    ' + (alias ? 'from_' : key) + ': ' + pythonType(field) + suffix;
+  });
+  return 'class ' + className(name) + '(StrictProtocolModel):\n' + fields.join('\n');
+}
+
+const models = Object.entries(defs).filter(([, def]) => def.type === 'object');
+const pythonModels = pythonBase + models.map(model).join('\n\n\n') +
+  '\n\n\n' + models.map(([name]) => className(name) + '.model_rebuild()').join('\n') + '\n';
 fs.writeFileSync(new URL('../sdk/python/agentbus/models_generated.py', root), pythonModels);
 
 // Generate shared conformance vectors for Go and Python tests.
@@ -151,6 +101,9 @@ const reqMsg = {
 };
 
 const replyMsg = {
+  message_type: "response",
+  in_reply_to: reqMsg.id,
+  created_at: "2026-12-19T08:00:00Z",
   id: '77777777-7777-4777-8777-777777777777',
   task_id: TASK_ID,
   trace_id: 'trace-001',
@@ -177,7 +130,8 @@ const mdFields = (extra = {}) => ({
   project_id: PROJECT_ID,
   from: { worker_id: PLANNER_WORKER, role_id: PLANNER_ROLE },
   to: { worker_id: MANAGER_WORKER, role_id: MANAGER_ROLE },
-  subject: `t-${TASK_ID}`,
+  subject: "Implementation plan",
+  task_id: TASK_ID,
   history: [reqMsg],
   ...extra,
 });
@@ -193,6 +147,9 @@ const write = (folder, name, value) =>
   fs.writeFileSync(new URL(`vectors/${folder}/${name}`, root), value);
 
 // Valid vectors
+const legacy = mdFields();
+delete legacy.task_id;
+write('valid', 'legacy.md', renderMd(legacy));
 write('valid', 'task_md_file_0.md', renderMd(mdFields()));
 write('valid', 'task_md_file_empty_history.md', renderMd(mdFields({ history: [] })));
 write('valid', 'agent_msg_request.json', JSON.stringify(reqMsg, null, 2) + '\n');
@@ -201,6 +158,9 @@ write('valid', 'agent_msg_close.json', JSON.stringify(closeMsg, null, 2) + '\n')
 
 // Invalid Markdown vectors
 const badDocs = {
+  unordered_history: mdFields({history: [replyMsg, {...reqMsg, created_at: "2026-12-18T08:00:00Z"}]}),
+  duplicate_content: mdFields({content: "conflicting body"}),
+  foreign_history: mdFields({task_id: TASK_ID.replace("5555", "9999")}),
   bad_project_id: mdFields({ project_id: 'PROJECT-001' }),
   missing_subject: (() => {
     const f = mdFields();
@@ -228,6 +188,11 @@ for (const [name, raw] of Object.entries(unsafeYaml)) {
 
 // Invalid agent_msg JSON vectors
 const badMsgs = {
+  missing_parent: {...replyMsg, in_reply_to: undefined},
+  duplicate_files: {...replyMsg, files: [...replyMsg.files, ...replyMsg.files]},
+  bad_parent: {...replyMsg, in_reply_to: "invalid"},
+  bad_timestamp: {...replyMsg, created_at: "today"},
+  bad_type: {...replyMsg, message_type: "unknown"},
   bad_task_id: { ...reqMsg, task_id: 'TASK-1' },
   bad_reply_to: { ...reqMsg, reply_to: `${PROJECT_ID}.${MODULE_ID}.${PLANNER_ROLE}` },
   bad_action: { ...reqMsg, action: 'delete' },

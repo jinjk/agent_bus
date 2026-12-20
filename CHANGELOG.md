@@ -4,6 +4,15 @@
 
 ### Added
 
+- Added `scripts/testenv.py` and Make targets for isolated reset, seed, cleanup and full integration runs. Each enabled integration pytest session starts with fresh data and shares one stack until teardown, including in CI.
+
+- Migration 011 records a final Markdown file for recovery on retry. Use `publish_result(..., final=True)` to designate a final output. Intermediate files remain available during a wait.
+- The MinIO client signs the checksum header so invalid PUT bodies are rejected before publication. The [verification record](doc/tasks/done/durable-conversations.md) includes live integration and outage results.
+
+- Added correlated replies, worker inboxes and transactional waits with bound session recovery. Migration 010 adds dispatch references, inbox state and wait records.
+- Updated the entity schema, SDK models, OpenAPI and shared protocol vectors. New Markdown publications include task identity and keep content in the body.
+- Changed the JetStream transport filters and worker permissions. Coordinate upgrades using the [NATS rollout notes](deploy/nats/README.md).
+
 - Bound claimed tasks to one worker and fenced active runs with runner leases. A recheck parks only the affected task; the original sender's reply queues it on the same worker without interrupting another task.
 - Added durable recheck inboxes, task-linked Markdown communication history with optional opaque session references, and read-only worker status by role. No agent memory or native transcripts are stored.
 - Added Python SDK and task-scoped MCP access to rechecks, communication history, and role status. Existing workers should be upgraded with the registry to recognize the new recheck event types.

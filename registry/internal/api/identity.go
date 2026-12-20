@@ -126,6 +126,11 @@ func (s *Server) putMember(q *Request) (any, int, error) {
 	if e := q.Tx.QueryRow(q.Ctx, `SELECT p.name, m.name, r.name FROM projects p JOIN modules m ON m.project_id=p.project_id AND m.module_id=$2 JOIN roles r ON r.role_id=$3 WHERE p.project_id=$1`, q.Project, module, r).Scan(&projectName, &moduleName, &roleName); e != nil {
 		return nil, 0, problem(422, "InvalidRequest", "project, module, and role must exist")
 	}
+	for _, seg := range []string{projectName, moduleName, roleName} {
+		if protocol.ValidatePathSegment(seg) != nil {
+			return nil, 0, problem(422, "InvalidPathSegment", "invalid workspace")
+		}
+	}
 	workspacePath := projectName + "/" + moduleName + "/" + roleName
 	if _, e := q.Tx.Exec(q.Ctx, `INSERT INTO module_roles(project_id,module_id,role_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, q.Project, module, r); e != nil {
 		return nil, 0, e

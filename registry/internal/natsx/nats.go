@@ -74,6 +74,15 @@ func TaskQueueSubject(taskID string) string {
 	return "t-" + taskID
 }
 
+// WireSubject keeps stored addresses stable while giving JetStream an
+// entire prefix token to match in the c.*.*.* and t.* stream filters.
+func WireSubject(subject string) string {
+	if !protocol.RoleQueueSubject.MatchString(subject) && !protocol.TaskQueueSubject.MatchString(subject) {
+		return ""
+	}
+	return subject[:1] + "." + subject[2:]
+}
+
 func RoleConsumerName(projectID, moduleID, roleID string) string {
 	return "role-" + projectID + "-" + moduleID + "-" + roleID
 }
@@ -89,7 +98,7 @@ func (b *Bus) ProvisionRoleQueue(projectID, moduleID, roleID string) error {
 	}
 	_, err := b.JS.AddConsumer(RoleQueuesStream, &nats.ConsumerConfig{
 		Durable:       RoleConsumerName(projectID, moduleID, roleID),
-		FilterSubject: subject,
+		FilterSubject: WireSubject(subject),
 		AckPolicy:     nats.AckExplicitPolicy,
 		AckWait:       60 * time.Second,
 		MaxDeliver:    5,
@@ -113,7 +122,7 @@ func (b *Bus) ProvisionTaskQueue(taskID string) error {
 	}
 	_, err := b.JS.AddConsumer(TaskQueuesStream, &nats.ConsumerConfig{
 		Durable:       TaskConsumerName(taskID),
-		FilterSubject: subject,
+		FilterSubject: WireSubject(subject),
 		AckPolicy:     nats.AckExplicitPolicy,
 		AckWait:       60 * time.Second,
 		MaxDeliver:    5,
@@ -137,7 +146,11 @@ func (b *Bus) CloseTaskQueue(taskID string) error {
 }
 
 func (b *Bus) Publish(ctx context.Context, subject, id string, payload []byte) error {
-	m := nats.NewMsg(subject)
+	wire := WireSubject(subject)
+	if wire == "" {
+		return fmt.Errorf("invalid delivery subject")
+	}
+	m := nats.NewMsg(wire)
 	m.Data = payload
 	m.Header.Set("Nats-Msg-Id", id)
 	_, e := b.JS.PublishMsg(m, nats.Context(ctx))
@@ -152,21 +165,12 @@ func ACL(projectID, moduleID, roleID, workerID string) (map[string]any, error) {
 	}
 	roleConsumer := RoleConsumerName(projectID, moduleID, roleID)
 	pub := []string{
-		"registry.agent.heartbeat",
-		"registry.agent.register",
-		roleSubject,
-		"t-*",
 		"$JS.API.CONSUMER.MSG.NEXT." + RoleQueuesStream + "." + roleConsumer,
 		"$JS.API.CONSUMER.INFO." + RoleQueuesStream + "." + roleConsumer,
 		"$JS.ACK." + RoleQueuesStream + "." + roleConsumer + ".>",
-		"$JS.API.CONSUMER.CREATE." + TaskQueuesStream + ".>",
-		"$JS.API.CONSUMER.DELETE." + TaskQueuesStream + ".>",
-		"$JS.API.CONSUMER.MSG.NEXT." + TaskQueuesStream + ".>",
-		"$JS.API.CONSUMER.INFO." + TaskQueuesStream + ".>",
-		"$JS.ACK." + TaskQueuesStream + ".>",
 	}
 	return map[string]any{
 		"publish":   map[string]any{"allow": pub},
-		"subscribe": map[string]any{"allow": []string{"_INBOX.>", roleSubject, "t-*"}},
+		"subscribe": map[string]any{"allow": []string{"_INBOX.>"}},
 	}, nil
 }

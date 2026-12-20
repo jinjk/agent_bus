@@ -2,12 +2,14 @@
 
 The language-neutral contract (design §5 and §6). Canonical entity, queue, message, and Markdown document definitions use JSON Schema 2020-12.
 
+Edit the [canonical v2 schema](../schema/entities.schema.json) and run `node schemas/generate.mjs` from the repository root. See the [entity diagram](../schema/entities.mmd), [generation notes](../../schemas/README.md) and [shared vectors](../../schemas/vectors/). Run `make test` to exercise the Go and Python contracts.
+
 ## 1. Persisted task Markdown document (`task_md_file`)
 
 Each persisted message document is a `task_md_file`. No separate non-Markdown attachments exist in the system; each message may reference zero or more `task_md_file` documents in `agent_msg.files`.
 
 - **Filename:** `<task_id>_<seq_number>.md`, where `<seq_number>` is allocated by a sequence service starting at `1000000` (for example, `task-55555555-5555-4555-8555-555555555555_1000000.md`).
-- **Storage:** MinIO bucket `agent_bus`, relative `parent_dir` `<project_name>/<module_name>/<role_name>/<task_id>` (no leading `/`; uses entity names for readability). Full object key: `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`.
+- **Storage:** Configured MinIO bucket (default `agent-bus`), relative `parent_dir` `<project_name>/<module_name>/<role_name>/<task_id>` (no leading `/`; uses entity names for readability). Full object key: `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`.
 
 ### 1.1 Fields in `task_md_file` (`fields_in_md_file`)
 
@@ -17,9 +19,13 @@ Each persisted message document is a `task_md_file`. No separate non-Markdown at
 | `project_id` | string | yes | Globally unique `project-<uuid>` |
 | `from` | object | yes | Endpoint `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
 | `to` | object | yes | Endpoint `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
-| `subject` | string | yes | Non-empty subject (e.g. queue subject or document title) |
+| `task_id` | task_id | new files | Must match the reservation, file name, path and history |
+| `created_at` | timestamp | no | Creation time |
+| `subject` | string | yes | Human-readable document title |
 | `history` | `agent_msg[]` | yes | Ordered list of prior `agent_msg` records for this task/document |
 | `content` | string | yes | Markdown body content |
+
+The body is the only source of parsed `content`. Reject a YAML content key. Select relevant messages in chronological order within the 64 KiB header budget. Keep complete history in PostgreSQL. The entire document is limited to 1 MiB.
 
 ### 1.2 Parsing (all SDKs must match)
 
@@ -55,7 +61,10 @@ Primary wire message format for both `role_message_queue` and `task_message_queu
 | `id` | string | yes | Standard hyphenated UUID |
 | `task_id` | string | yes | Globally unique `task-<uuid>` |
 | `trace_id` | string | yes | Non-empty trace identifier |
-| `reply_to` | string | yes | Valid NATS queue subject (`c-...` or `t-...`) for replies |
+| `message_type` | string | no | request, response, notification or error |
+| `in_reply_to` | UUID | responses | Direct parent in this task |
+| `created_at` | timestamp | no | Registry time in RFC 3339 format |
+| `reply_to` | string | yes | Logical reply address (`c-...` or `t-...`) for replies |
 | `from` | object | yes | `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
 | `to` | object | yes | `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
 | `content` | string | yes | Message body text |
@@ -63,6 +72,12 @@ Primary wire message format for both `role_message_queue` and `task_message_queu
 | `files` | string[] | no | Optional list of `task_md_file` filenames (`<task_id>_<seq_number>.md`) |
 
 Messages are JSON with a maximum size of 64 KiB.
+
+### Matching replies within a task
+
+A workflow may span several tasks under one `trace_id`. Within a task, two review requests can share the same trace, task and return address. Each request has its own `id`. A response sets `in_reply_to` to that request ID, so the second review can arrive first without resolving the first wait. No additional correlation ID is needed.
+
+The registry routes the response to the **parent's** stored `reply_to`. The response's own `reply_to` controls a later reply. An omitted address on the send API defaults to the current task. The stored envelope always has an address. See the [request and reply example](agent-message-bus-design.md#62-initial-request-role_message_queue) and [JetStream routing rules](05-messaging-nats.md).
 
 ## 3. Identifier and subject rules
 
@@ -90,9 +105,9 @@ All identifiers are token-safe (no `.`, `*`, `>` or whitespace) so they can be i
 
 ## 5. Tasks (checklist)
 
-- [ ] Finalize JSON Schema and conformance vectors for `agent_msg` and `task_md_file`
+- [x] Finalize JSON Schema and conformance vectors for `agent_msg` and `task_md_file`
 - [ ] Reference validator in Go (registry) and Python (SDK) with identical error codes
 - [ ] Safe front-matter parser with a hostile-input test set (billion-laughs, huge numbers, duplicate keys, BOM, CRLF)
-- [ ] Sequence-number allocation service for `<task_id>_<seq_number>.md` (starting at `1000000`)
+- [x] Sequence-number allocation service for `<task_id>_<seq_number>.md` (starting at `1000000`)
 
 **Done when:** the Go and Python validators agree on 100% of the vectors and enforce all prefixed-UUID and subject rules.

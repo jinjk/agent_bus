@@ -89,7 +89,10 @@ func (s *Server) setSession(q *Request, t M, n int) (any, int, error) {
 	if err == nil {
 		_, err = q.Tx.Exec(q.Ctx, `UPDATE messages SET recipient_session_ref=$4
  WHERE project_id=$1 AND task_id=$2 AND message_id::text=$3 AND recipient_session_ref IS NULL`,
-			q.Project, t["task_id"], requestMessage(q, t, n-1), ref)
+			q.Project, t["task_id"], t["dispatch_message_id"], ref)
+	}
+	if err == nil {
+		_, err = q.Tx.Exec(q.Ctx, `UPDATE tasks SET agent_session_id=$3 WHERE project_id=$1 AND task_id=$2`, q.Project, t["task_id"], ref)
 	}
 	return M{"session_ref": ref}, 200, err
 }
@@ -113,12 +116,13 @@ func (s *Server) requestRecheck(q *Request, t M, n int) (any, int, error) {
 	if (category != "unclear" && category != "risk") || question == "" || len(question) > 8000 {
 		return nil, 0, problem(422, "InvalidRecheck", "category and question (1..8000 bytes) required")
 	}
-	if t["result"] != nil {
+	if t["result_file_name"] != nil {
 		return nil, 0, problem(422, "ResultAlreadyPublished", "cannot park a task with a published result")
 	}
+	t["_sender_session"] = t["agent_session_id"]
 	t["_recipient_session"] = t["sender_session_ref"]
 	if err := s.event(q, "task.recheck.requested", t, M{"agent_id": t["created_by_agent_id"]}, nil,
-		M{"category": category, "question": question}, requestMessage(q, t, n-1)); err != nil {
+		M{"category": category, "question": question}, t["dispatch_message_id"]); err != nil {
 		return nil, 0, err
 	}
 	mid := t["_event_id"]
@@ -173,6 +177,7 @@ func (s *Server) replyRecheck(q *Request) (any, int, error) {
 	if ref != nil {
 		document = ref
 	}
+	t["_recipient_session"] = t["agent_session_id"]
 	t["_sender_session"] = t["sender_session_ref"]
 	if err = s.event(q, "task.recheck.replied", t, M{"agent_id": t["bound_worker_agent_id"]}, document, M{"answer": answer}, mid); err != nil {
 		return nil, 0, err
@@ -236,7 +241,7 @@ func (s *Server) roleStatus(q *Request) (any, int, error) {
  THEN COALESCE(x.activity,'unknown') ELSE 'unknown' END,
  'activity_at',x.activity_at,'updated_at',t.updated_at) ORDER BY t.task_id)
  FROM tasks t LEFT JOIN task_attempts x ON (x.project_id,x.task_id,x.attempt)=(t.project_id,t.task_id,t.attempt_count)
- WHERE t.project_id=m.project_id AND t.bound_worker_agent_id=m.agent_id AND t.status IN ('pending','running','waiting_for_recheck')),'[]'))
+ WHERE t.project_id=m.project_id AND t.bound_worker_agent_id=m.agent_id AND t.status IN ('pending','running','waiting','waiting_for_recheck')),'[]'))
  FROM project_members m JOIN agents a USING(agent_id) LEFT JOIN worker_runners w USING(project_id,agent_id)
  WHERE m.project_id=$1 AND m.module_id=$2 AND m.role_id=$3 ORDER BY m.agent_id`, q.Project, module, param(q, "role"))
 	return M{"workers": items, "as_of": time.Now().UTC()}, 200, err

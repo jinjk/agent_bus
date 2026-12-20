@@ -32,85 +32,51 @@ Errors use RFC 7807 problem+json with a stable `code` field. Mutating calls acce
 | Method + path | Purpose |
 |---|---|
 | `POST /agents`, `GET /agents/{id}` | Admin registration; read an agent and its capabilities |
-| `POST /agents/{id}/heartbeat` | HTTP heartbeat fallback (the primary path is NATS, see §6) |
+| `POST /agents/{id}/heartbeat` | HTTP heartbeat used by the SDK |
 | `GET/PUT /roles/{role}` | Role definitions (admin) |
 | `PUT /projects/{pid}/members/{agent}` | Assign an agent to the project with `{module_id, role, local_directory, permissions}`. An agent has one module-role per project; changing it replaces the membership and triggers NATS consumer provisioning. |
 | `GET /projects/{pid}/members/me` | The caller's own module-role, role/project instructions, `max_concurrency`, effective permissions, durable names and `local_directory`. The SDK loads skills from repository templates initially. |
 | `GET /projects/{pid}/members?module=&role=` | Discovery of participants and capabilities (principle 4) |
 
-### Requirements, tasks
-| Method + path | Purpose |
+### Tasks, messages and worker recovery
+
+These routes are relative to `/v1/projects/{pid}`. See the [OpenAPI contract](../../registry/openapi.yaml) and the [registry router](../../registry/internal/api/api.go).
+
+| Method and path | Purpose |
 |---|---|
-| `POST /projects/{pid}/requirements` | Create a trace, a root task and the reservation for the root document (D5) |
-| `POST /projects/{pid}/tasks` | Create a task: `{trace_id, parent_task_id?, module_id?, assigned_role \| assigned_agent, inputs[], subject, deadline?, max_attempts?}`. If omitted, `module_id` inherits from a parent task or defaults to `default`. |
-| `GET /projects/{pid}/tasks/{tid}` | State, attempts, result reference |
-| `POST /projects/{pid}/tasks/{tid}/attempts` | Called by a worker on receipt (`task.accepted`). Returns an attempt number and a lease. 409 if the task is already running under a live lease or is terminal. |
-| `POST .../attempts/{n}/progress` | Extends the lease (the progress ack) |
-| `POST .../attempts/{n}/complete` | `{result: {id, revision}}`. Requires the result revision to be published. |
-| `POST .../attempts/{n}/fail` | `{error, retryable}` |
-| `POST /projects/{pid}/tasks/{tid}/cancel` | Cancel and emit `task.cancel` |
+| `POST /tasks`, `GET /tasks/{tid}` | Create a task for a module and role, then inspect its binding, attempts and publication state. |
+| `POST /tasks/{tid}/attempts` | Claim or resume work. On resume the response includes replies in the original request order. |
+| `POST /tasks/{tid}/attempts/{n}/session` | Persist an opaque session reference for recovery. |
+| `POST /tasks/{tid}/attempts/{n}/wait` | Atomically send 1–32 requests and park the active attempt. The timeout defaults to 3600 seconds and accepts 1–604800 seconds, bounded by the task deadline. |
+| `POST /tasks/{tid}/messages` | Send a message or reply to the parent named by `in_reply_to`. The registry validates endpoints and the parent's stored return address. |
+| `GET /inbox`, `POST /inbox/{mid}/ack` | Read addressed messages and bound pending work. Acknowledge a processed message. |
+| `GET /tasks/{tid}/history` | Read the ordered communication history. |
+| `POST /tasks/{tid}/attempts/{n}/progress`, `…/complete`, `…/fail` | Renew, complete or fail an active attempt. |
+| `POST /tasks/{tid}/cancel` | Cancel work and close unresolved waits. |
 
-### Documents
-| Method + path | Purpose |
-|---|---|
-| `POST /projects/{pid}/documents/reserve` | `{doc_type, document_id? (revision of an existing doc), previous_revision?, trace_id, task_id?}` → `{id, revision, upload: {entry_url, expires}, reservation_ttl}` |
-| `POST /projects/{pid}/documents/{id}/revisions/{rev}/publish` | `{manifest}`: full front matter and entry checksum. The publish transaction is in §3. |
-| `GET /projects/{pid}/documents/{id}/revisions/{rev}` | Metadata plus `download_url` (presigned GET) for the entry document. Never resolves "latest". |
-| `GET /projects/{pid}/documents/{id}/current` | Explicit current published revision |
-| `GET /projects/{pid}/documents/{id}/revisions` | Revision history with `previous_revision` links |
-| `GET /projects/{pid}/documents/{id}/revisions/{rev}/lineage?direction=up\|down&depth=` | Ancestors (`up`) or dependents (`down`) |
-| `GET /projects/{pid}/staleness?agent=&state=open` | Open stale items for an agent |
-| `POST /projects/{pid}/staleness/dismiss` | Owner dismisses with a note |
-
-### Planned worker-session operations (D14)
-
-The module-role status view lists workers and their tasks with liveness, task lifecycle, reported activity and update timestamps. Rechecks return to the same bound local worker context.
+The original recheck operations remain separate. See [worker sessions and rechecks](../tasks/done/worker-sessions-and-rechecks.md).
 
 ### Ops
 `GET /healthz`, `GET /readyz` (DB + NATS + S3 checks), `GET /metrics`.
 
-## 3. Publish pipeline (the core flow)
+## 3. Task Markdown publication
 
-Matches design §8 and the Reliability section. Three phases keep S3 and PostgreSQL consistent without a distributed transaction.
+Under `/v1/projects/{pid}/tasks/{tid}/files`, the SDK uses `POST /reserve`, `POST /{file_name}/uploads`, a signed PUT to storage and `POST /{file_name}/publish`. Readers use `GET /{file_name}` for published metadata and a signed download. See the [upload and verification flow](06-artifact-storage.md#3-upload-flow-agent-side-driven-by-the-sdk).
 
-**Phase A — reserve** (`documents/reserve`), one DB transaction:
-1. Authorize (`doc.publish` in the project; the author role is the caller's role in the project).
-2. Allocate the next `<seq_number>` for the task (starting at `1000000`) from the sequence service so the filename is `<task_id>_<seq_number>.md`.
-3. Insert the reserved `task_md_file` metadata row (`reserved_until = now() + TTL (default 1h)`).
-4. Return a presigned PUT URL scoped to `s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (06 §3).
-
-**Phase B — upload** (agent, directly to S3). No registry involvement. The document is invisible until committed in Phase C.
-
-**Phase C — publish** (`.../publish`), keyed by `Idempotency-Key`:
-1. Parse and validate `fields_in_md_file` (`trace_id`, `project_id`, `from`, `to`, `subject`, `history`, `content`) against the `task_md_file` schema (04 §1).
-2. Verify the S3 object: HEAD the object, compare size and SHA-256 (via the stored checksum header, or by streaming if the backend lacks checksum support). Any mismatch → 422 and the reservation stays open for retry.
-3. **Single DB transaction:**
-   - mark the `task_md_file` published (set checksum, size, `published_at`)
-   - persist the associated `agent_msg` record and update task state
-   - publish the `agent_msg` referencing `<task_id>_<seq_number>.md` in `files` to `c-<project_id>.<module_id>.<role_id>` or `t-<task_id>`
-4. Respond `201` with the final `task_md_file` reference. A repeated request with the same idempotency key returns the stored response.
-
-The notification is emitted only from the outbox, i.e. after the commit, and only because the objects were verified before the commit.
+A worker can pass `final_attempt` on publication. The registry verifies the active attempt and records the final file atomically with publication. A second final file is rejected. Sending a message referencing the file and completing the task are separate operations.
 
 ## 4. Task engine
 
-State machine (guards enforced in `tasks` and mirrored by DB trigger):
-
 ```text
-created ──(inputs all published)──► pending ──(attempt started)──► running ──► completed
-   │                                   │                              │  ├──► failed (retries exhausted)
-   └────────────── cancel ─────────────┴──────────────────────────────┘  └──► pending (retry; attempt++)
-                                  any non-terminal ──► cancelled
+pending → running → completed
+             ├──→ pending (retry)
+             ├──→ waiting → pending (all replies received)
+             └──→ waiting_for_recheck → pending (recheck answered)
 ```
 
-- **Creation:** validate the target `role_id` has at least one worker in the module, allocate `task-<uuid>`, and dispatch the initial `agent_msg` to `c-<project_id>.<module_id>.<role_id>` with `reply_to: t-<task_id>`.
-- **Attempts:** `POST attempts` verifies the caller's `role_id` and `worker_id`, records the active attempt lease, and transitions the task to `running`. If a redelivered `agent_msg` arrives for a `running` task with a live lease held by another worker, return 409 and the SDK acks and drops the message. If the same worker retries, return the existing attempt (idempotent).
-- **Timeout sweeper** (every 15 s, `SKIP LOCKED`): attempts past their lease become `timed_out`. If retries remain, move back to `pending` and redeliver with backoff. Otherwise mark `failed` and notify on `reply_to`.
-- **Completion:** marks the task `completed`, persists the final `agent_msg` (and any `task_md_file` references) on `t-<task_id>`, and the client sends `agent_msg` with `action: "close"` to release the runtime `t-<task_id>` queue.
-- **Cancellation:** marks the task `cancelled`, sends `agent_msg` with `action: "close"` on `t-<task_id>` to stop execution and release the runtime queue, and ends the live attempt as `cancelled`.
-- **Deadline:** a task past `deadline` is failed by the sweeper (non-retryable).
+The first authorized claim binds the worker. A parked attempt releases the execution slot. A successful wait queues a new attempt for that worker. Timeout or an error reply fails a wait, and cancellation closes any unresolved waits. Terminal tasks cannot resume. See [delivery and recovery](05-messaging-nats.md#3-waiting-and-recovery) for the outbox and inbox behavior.
 
-## 5. Staleness (design §5.4)
+## 5. Staleness (design goal, §5.4)
 
 Runs inside the publish transaction when the new revision has a `previous_revision`:
 1. Recursive reverse traversal (02 §4) from all older revisions of the document.
@@ -119,7 +85,7 @@ Runs inside the publish transaction when the new revision has a `previous_revisi
 4. For each affected revision's owner agent, emit one `inference.dependency.changed` event with `{stale: {id, revision}, caused_by: {id, revision}, path_length}`. The event goes to `project.{pid}.agent.{owner}.message` and the trace event subject.
 5. Nothing is regenerated or rewritten. Old revisions stay valid. When an agent publishes a revision whose `history` includes the new source, matching staleness rows move to `resolved`.
 
-## 6. Heartbeat and registration over NATS
+## 6. Heartbeat and registration over NATS (proposed)
 
 - The registry subscribes to Core NATS `registry.agent.heartbeat` (queue group `registry`). Payload: `{agent_id, load, ts}`. Updates are batched (flush every 5 s) into `agents.last_heartbeat`.
 - A sweeper marks agents `offline` after 3 missed intervals (default 10 s interval, 30 s threshold).

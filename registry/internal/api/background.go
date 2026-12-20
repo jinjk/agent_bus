@@ -70,7 +70,8 @@ func (s *Server) relay(ctx context.Context) {
 		return
 	}
 	defer tx.Rollback(ctx)
-	rows, e := tx.Query(ctx, `SELECT o.event_id::text,o.subject,o.payload FROM outbox o
+	rows, e := tx.Query(ctx, `SELECT o.event_id::text,o.subject,o.payload,
+   CASE WHEN o.payload->>'action'='close' THEN o.payload->>'task_id' ELSE '' END FROM outbox o
  WHERE o.status='pending' AND o.next_attempt_at<=now() AND NOT EXISTS (
  SELECT 1 FROM outbox prior WHERE prior.status='pending' AND prior.subject=o.subject AND (prior.created_at,prior.event_id)<(o.created_at,o.event_id))
  ORDER BY o.created_at,o.event_id LIMIT 100 FOR UPDATE OF o SKIP LOCKED`)
@@ -78,13 +79,13 @@ func (s *Server) relay(ctx context.Context) {
 		return
 	}
 	type event struct {
-		id, subject string
-		payload     []byte
+		id, subject, closeTask string
+		payload                []byte
 	}
 	events := []event{}
 	for rows.Next() {
 		var v event
-		if rows.Scan(&v.id, &v.subject, &v.payload) == nil {
+		if rows.Scan(&v.id, &v.subject, &v.payload, &v.closeTask) == nil {
 			events = append(events, v)
 		}
 	}
@@ -93,6 +94,9 @@ func (s *Server) relay(ctx context.Context) {
 		publishCtx, c := context.WithTimeout(ctx, 2*time.Second)
 		err := s.Bus.Publish(publishCtx, v.subject, v.id, v.payload)
 		c()
+		if err == nil && v.closeTask != "" {
+			err = s.Bus.CloseTaskQueue(v.closeTask)
+		}
 		if err == nil {
 			_, e = tx.Exec(ctx, `UPDATE outbox SET status='published',published_at=now() WHERE event_id=$1`, v.id)
 		} else {
@@ -157,7 +161,7 @@ func (s *Server) sweepProject(ctx context.Context, p string) {
 			return
 		}
 	}
-	overdue, e := store.Many(ctx, tx, `SELECT to_jsonb(t) FROM tasks t WHERE project_id=$1 AND ((status IN ('created','pending') AND deadline<=now()) OR (status='waiting_for_recheck' AND recheck_deadline<=now()))`, p)
+	overdue, e := store.Many(ctx, tx, `SELECT to_jsonb(t) FROM tasks t WHERE project_id=$1 AND ((status IN ('created','pending') AND deadline<=now()) OR (status='waiting' AND EXISTS(SELECT 1 FROM message_waits w WHERE w.project_id=t.project_id AND w.task_id=t.task_id AND w.status='waiting' AND w.expires_at<=now())) OR (status='waiting_for_recheck' AND recheck_deadline<=now()))`, p)
 	if e != nil {
 		return
 	}

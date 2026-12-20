@@ -1,5 +1,7 @@
 # Implemented scope
 
+See [Running tests](09-poc-and-testing.md#1-running-tests) for local and CI commands. Each enabled integration session gets one fresh stack. The [isolation record](../tasks/done/test-run-isolation.md) documents verification across runs.
+
 | Milestone | Implemented | Remaining |
 |---|---|---|
 | M0 Contracts | Shared schemas, Go and Python vector tests, OpenAPI description | Generated clients/server types and exhaustive vectors |
@@ -9,9 +11,10 @@
 | M4 Delivery | Module-role and direct routing, durable outbox, per-subject ordering, membership consumers and local ACLs | Dynamic NATS credential provisioning, full broadcast subscription API and outage stress testing |
 | M5 Python SDK | Document client, locally bounded worker-context dispatch, task workspaces, lease renewal and delivery retry | Document caching and stronger shutdown controls |
 | M5b Harness | Task-scoped MCP listener, deterministic stub, and standalone OpenCode adapter [verified on the local stack with DeepSeek](../tasks/changes/opencode-harness-adapter.md#live-verification) | Sandbox and broader tool surface |
-| M6 PoC | Live manager/planner/reviewer flow and focused integration tests | Remaining scenarios in the full failure-injection matrix |
+| M6 PoC | Live planner review and resume, harness recovery, NATS outage and [isolated integration runs](09-poc-and-testing.md) | Remaining scenarios in the full failure-injection matrix |
 | M7 Hardening | Local-only deployment, basic metrics and audit log | Production TLS and secret management, quotas, tracing, benchmarks, Go SDK and later Java SDK |
 | Worker sessions and rechecks | Worker-context bindings, one active task per context, recheck inbox and replies, Markdown history, runner fencing, read-only role status. See the [completed core change](../tasks/done/worker-sessions-and-rechecks.md). | Automatic wake-up of an idle native agent session, deferred beyond the initial adapter. |
-| [Entity schema & task queues](../tasks/changes/entity-schema-and-task-queues.md) | Prefixed-UUID IDs, `entities.schema.json` codegen + shared Go/Python vectors, `agent_msg` (`action: "close"`), `task_md_file` (`<task_id>_<seq_number>.md` starting at `1000000` in MinIO `agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`), `ROLE_QUEUES` (`c-*.*.*`) & `TASK_QUEUES` (`t-*`), migration `008`, updated SDK/harness and unit tests. | Full Docker Compose integration and live PoC run against the migrated stack. |
+| [Entity schema and task queues](../tasks/done/entity-schema-and-task-queues.md) | Prefixed IDs, immutable Markdown in the `agent-bus` bucket, shared vectors, and live Compose verification. The [registry maps logical addresses to NATS subjects](05-messaging-nats.md#1-routing). | Backfilling legacy v1 data remains deferred. |
+| [Durable conversations](../tasks/done/durable-conversations.md) | Schema v2, explicit `reply_to`, parent matching via `in_reply_to`, worker inboxes, batch waits, bound resumption and recovery of a final publication (migrations 010–011). | Stress testing under sustained replay and outages. |
 
-Two interface details were made explicit during implementation. A separate `uploads` endpoint signs the exact object bytes once reservation IDs are known. Retries reuse the task request ID, but each JetStream delivery has a new message ID and stale deliveries cannot claim a later attempt.
+File reservation and upload authorization are separate. The registry signs the exact object bytes once the file name is known. A retry has a new dispatch message ID, so a stale delivery cannot claim a later attempt.

@@ -2,26 +2,24 @@
 
 Covers design Phase 1: NATS with JetStream, MinIO (S3), PostgreSQL, and local dev configuration.
 
-## 1. Local development stack (`deploy/docker-compose.yml`)
+## 1. Development and integration stacks
 
-| Service | Image (pin version/digest) | Ports | Notes |
-|---|---|---|---|
-| `nats` | `nats:2.10+` with `-js -c /etc/nats/nats.conf` | 4222, 8222 (monitor) | Volume for JetStream store. Config file holds accounts and users (dev). |
-| `minio` | MinIO or S3-compatible (see §3) | 9000, 9001 | Volume for data. Versioning enabled on the bucket. |
-| `postgres` | `postgres:16` | 5432 | Volume. |
-| `minio-init` | `minio/mc` one-shot | — | Creates the bucket, policies and service user. Idempotent. |
-| `nats-init` | `natsio/nats-box` one-shot | — | Creates streams and base consumers (see 05). Idempotent (add, or update if it exists). |
-| `registryd` | built from `registry/` | 8080 | Added from M2; depends on the other three being healthy. |
+Both environments use [docker-compose.yml](../../deploy/docker-compose.yml). The registry applies migrations, provisions the versioned bucket and reconciles streams on startup. See [deployment](../../deploy/README.md) for service ports and bootstrap commands.
 
-Requirements:
-- Healthchecks on every service (`pg_isready`, `nats server check`, `mc ready`).
-- `deploy/.env.example` holds all endpoints and secrets. The real `.env` is git-ignored. No secrets are committed.
-- Root `Makefile` targets: `up`, `down`, `reset` (drop volumes), `migrate`, `bootstrap`, `logs`, `test-integration`.
-- The same config keys feed prod: `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_FORCE_PATH_STYLE`, `NATS_URL`, `NATS_CREDS`, `DATABASE_URL`.
+| Resource | Development | Integration tests |
+|---|---|---|
+| Compose project | `agentbus` by default | `agentbus-test` |
+| Host ports | Configured loopback ports | Fresh loopback ports per run |
+| Service configuration | `deploy/.env` | `build/test-stack/.env` |
+| Worker tokens | `build/dev-credentials.json` | `build/test-stack/dev-credentials.json` |
+| Worker directories | `build/<worker-name>/` | `build/test-stack/<worker-name>/` |
+| PostgreSQL, JetStream and MinIO volumes | Persist across `make down`. `make reset` deletes them. | Recreated at session startup and removed at teardown |
+
+For development, use `make up seed`. Integration runs set up their own services. Follow the [test guide](09-poc-and-testing.md#1-running-tests) for the lifecycle, focused runs and limits on concurrent checkouts. The remaining infrastructure sections include production design goals.
 
 ## 2. NATS / JetStream
 
-Stream and consumer definitions live in **one declarative file** (`deploy/nats/streams.json`), applied by `busctl bootstrap` and by `nats-init`. Details are in [05](05-messaging-nats.md). Infrastructure-level requirements:
+Stream definitions live in [streams.json](../../deploy/nats/streams.json). The registry reconciles them on startup and provisions consumers for memberships and task claims. Details are in [05](05-messaging-nats.md). Infrastructure-level requirements:
 
 - Server side: JetStream enabled, `max_payload` of 1 MB (messages carry references only), `max_file`/`max_mem` limits set.
 - Accounts: one application account `BUS`, and a separate `SYS` account for monitoring. The registry user has broad publish rights. Agent users get generated, narrow ACLs (08).
@@ -31,7 +29,7 @@ Stream and consumer definitions live in **one declarative file** (`deploy/nats/s
 
 ## 3. Object storage
 
-- Single bucket `agent_bus` (override with `S3_BUCKET`). Persisted task Markdown documents (`task_md_file`) live under `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (no leading `/`, `<seq_number>` starting at `1000000`; see 06).
+- Single bucket `agent-bus` (override with `S3_BUCKET`). Persisted task Markdown documents (`task_md_file`) live under `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (no leading `/`, `<seq_number>` starting at `1000000`; see 06).
 - Bucket versioning ON (protects against overwrite). A lifecycle rule aborts incomplete multipart uploads after 1 day.
 - Bootstrap creates a **registry service identity** with get/put/list on the bucket and delete only under the staging prefix. Agents get **no** direct credentials.
 - **MinIO edition check (blocking for prod, not for dev):** record which distribution is used (community server, vendor build, or another S3-compatible store). Record its maintenance and security-patch status and its licence in `deploy/README.md`. Add a CI job that runs the artifact integration tests against a second S3-compatible backend, to prove the endpoint stays swappable.
@@ -40,7 +38,7 @@ Stream and consumer definitions live in **one declarative file** (`deploy/nats/s
 ## 4. PostgreSQL
 
 - Version 16. A dedicated database `agentbus`. A migrator role has DDL rights; the service role has DML only.
-- Migration tool: **goose** or **golang-migrate** (pick one). SQL-file migrations in `registry/internal/migrations/`, embedded in the binary, applied by `busctl migrate` and optionally at startup under an advisory lock.
+- The [migration runner](../../registry/internal/migrations/migrate.go) embeds SQL files and applies them under an advisory lock on startup or through `busctl migrate`.
 - Extensions: `pgcrypto` (UUIDs) and `citext`. The MVP needs nothing else, since a recursive CTE handles traversal.
 - Backups: documented `pg_dump` procedure for dev. WAL archiving is deferred to M7.
 
@@ -51,12 +49,12 @@ Stream and consumer definitions live in **one declarative file** (`deploy/nats/s
 
 ## 6. Tasks (checklist)
 
-- [ ] `deploy/docker-compose.yml` with healthchecks and volumes
-- [ ] `deploy/nats/nats.conf` and `streams.json`
-- [ ] `minio-init` script (bucket, versioning, lifecycle, service user and policy)
-- [ ] `.env.example` and `Makefile`
-- [ ] Migration tool wired into `busctl migrate`
-- [ ] CI job that brings the stack up and runs smoke checks (publish/consume a NATS message, put/get an S3 object, `SELECT 1`)
-- [ ] `deploy/README.md` including the MinIO edition/licence note
+- [x] `deploy/docker-compose.yml` with healthchecks and volumes
+- [x] `deploy/nats/nats.conf` and `streams.json`
+- [ ] Production bucket lifecycle rules and separate service identity
+- [x] `.env.example` and `Makefile`
+- [x] Migration tool wired into `busctl migrate`
+- [x] Isolated CI integration stack with PostgreSQL, JetStream and MinIO checks
+- [x] `deploy/README.md` including the MinIO edition/licence note
 
-**Done when:** `make reset up bootstrap` yields a healthy stack from scratch in under 2 minutes and the smoke test passes.
+**Startup goal.** A fresh test stack should become healthy in under two minutes and pass the seed checks.

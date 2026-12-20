@@ -105,7 +105,7 @@ func (s *Server) Router() http.Handler {
 	add("POST", "/projects/{pid}/tasks", "task.create", s.createTask)
 	add("GET", "/projects/{pid}/tasks/{tid}", "doc.read", s.task)
 	add("POST", "/projects/{pid}/tasks/{tid}/attempts", "task.execute", s.attempt)
-	for _, action := range []string{"progress", "complete", "fail", "recheck", "session"} {
+	for _, action := range []string{"progress", "complete", "fail", "recheck", "session", "wait"} {
 		add("POST", "/projects/{pid}/tasks/{tid}/attempts/{attempt}/"+action, "task.execute", s.attemptAction)
 	}
 	add("POST", "/projects/{pid}/tasks/{tid}/messages", "task.execute", s.postTaskMessage)
@@ -118,6 +118,8 @@ func (s *Server) Router() http.Handler {
 	add("POST", "/projects/{pid}/runner/release", "task.execute", s.releaseRunner)
 	add("GET", "/projects/{pid}/roles/{role}/status", "doc.read", s.roleStatus)
 	add("GET", "/projects/{pid}/modules/{module}/roles/{role}/status", "doc.read", s.roleStatus)
+	add("GET", "/projects/{pid}/inbox", "task.execute", s.inbox)
+	add("POST", "/projects/{pid}/inbox/{mid}/ack", "task.execute", s.ackInbox)
 	add("GET", "/projects/{pid}/rechecks", "", s.recheckInbox)
 	add("POST", "/projects/{pid}/tasks/{tid}/rechecks/{mid}/reply", "", s.replyRecheck)
 	add("GET", "/projects/{pid}/tasks/{tid}/history", "doc.read", s.taskHistory)

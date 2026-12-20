@@ -1,7 +1,7 @@
 # Distributed AI Agent Collaboration Platform
 
 **Design baseline:** v0.2 — 2026-11-23  
-**Status:** Architecture baseline with a [target module hierarchy](#41-core-entities). See [implemented scope](status.md) for what is runnable.
+**Status:** Architecture baseline with a [target module hierarchy](#41-core-entities). See [implemented scope](status.md), [v2 contracts](04-protocol-schemas.md) and [running tests](09-poc-and-testing.md#1-running-tests).
 
 **Changes since v0.1:** an agent holds one role per project and a worker is bound to one project membership (§3, §4.1); agent harnesses integrate through a runner plus a task-scoped MCP server (§9.1).
 
@@ -90,7 +90,7 @@ All core entities use globally unique prefixed UUIDs (`project-<uuid>`, `module-
 
 #### Module-aware implementation
 
-Each `worker` is an instance of a `role` carrying its `project_id`, `module_id`, `role_id`, and `workspace_path` (`<project_name>/<module_name>/<role_name>`). Each `task` references its `role_id` and `worker_id`, uses `workspace_path: <worker.workspace_path>/<task_id>`, and records its `agent_session_id`.
+Each `worker` is an instance of a `role` carrying its `project_id`, `module_id`, `role_id`, and `workspace_path` (`<project_name>/<module_name>/<role_name>`). Each `task` references its `role_id`, can omit `worker_id` until claim, uses `workspace_path: <worker.workspace_path>/<task_id>`, and records its `agent_session_id`.
 
 | Entity / table | Important fields and purpose |
 |---|---|
@@ -99,8 +99,8 @@ Each `worker` is an instance of a `role` carrying its `project_id`, `module_id`,
 | `roles` | `id` (`role-<uuid>`), `name`, `description`, instructions, permissions |
 | `workers` | `id` (`worker-<uuid>`), `name`, `role_id`, `module_id`, `project_id`, `workspace_path` (`<project_name>/<module_name>/<role_name>`), status, max_concurrency, last_heartbeat |
 | `tasks` | `id` (`task-<uuid>`), `name`, `labels`, `role_id`, `worker_id`, `workspace_path` (`<worker.workspace_path>/<task_id>`), `agent_session_id`, status, timestamps |
-| `task_md_files` | `file_name` (`<task_id>_<seq_number>.md`), `parent_dir` (`<project_name>/<module_name>/<role_name>/<task_id>`), `storage` (`minio`, bucket `agent_bus`), `fields_in_md_file` (`trace_id`, `project_id`, `from`, `to`, `subject`, `history`, `content`) |
-| `messages` | `agent_msg` records (`id`, `task_id`, `trace_id`, `reply_to`, `from`, `to`, `content`, optional `files`); persisted even after runtime task queues are destroyed |
+| `task_md_files` | `file_name` (`<task_id>_<seq_number>.md`), `parent_dir` (`<project_name>/<module_name>/<role_name>/<task_id>`), `storage` (`minio`, bucket `agent-bus`), `fields_in_md_file` (`trace_id`, `project_id`, `task_id`, `from`, `to`, `subject`, `history`, `content`) |
+| `messages` | `agent_msg` records (`id`, `task_id`, `trace_id`, `reply_to`, `from`, `to`, `content`, optional `files`, `message_type`, `created_at` and parent `in_reply_to`). Responses require the parent ID. History survives task consumer removal. |
 
 #### Role skills and task workspace
 
@@ -113,7 +113,7 @@ The task workspace is local to the agent host, not a live MinIO prefix (using en
 └── <task_id>/                              # task.workspace_path
 ```
 
-When an `agent_msg` includes `files`, the SDK fetches the referenced `task_md_file` objects (`<task_id>_<seq_number>.md`) from MinIO (`s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`). MinIO stores persisted `task_md_file` documents, not the live local workspace.
+When an `agent_msg` includes `files`, the SDK fetches the referenced `task_md_file` objects (`<task_id>_<seq_number>.md`) from MinIO (`s3://agent-bus/<project_name>/<module_name>/<role_name>/<task_id>/`). MinIO stores persisted `task_md_file` documents, not the live local workspace.
 
 ### 4.2 Project directories
 
@@ -123,7 +123,7 @@ The logical project directory in S3 is different from the local workspace. Each 
 project_id: project-11111111-1111-4111-8111-111111111111
 project_name: billing-platform
 shared:
-  directory: s3://agent_bus/billing-platform/
+  directory: s3://agent-bus/billing-platform/
 local:
   directory: <workspace_root>/billing-platform/
 repository:
@@ -138,6 +138,8 @@ Because a membership carries exactly one role, the local directory is also the r
 
 `created -> pending -> running -> completed` with `failed` and `cancelled` alternatives. Failed tasks can be retried according to a bounded retry policy. Track attempts independently of document revisions. Task completion is distinct from document publication: an agent may produce multiple documents during one task.
 
+A worker can park a running task on a batch of requests. This changes its status to `waiting` and releases the execution slot. Once all matching responses arrive, the task returns to `pending` for the same worker. A new attempt receives the saved session reference and ordered responses. See [waiting and recovery](05-messaging-nats.md#3-waiting-and-recovery).
+
 ### 4.4 Worker sessions and rechecks (planned)
 
 - **Binding and execution.** A task targets a specific worker or a role. For a role-addressed task the first authorized claim binds it to a worker (for example, worker `R1` in the `planner` role). Each session belongs to exactly one task. A worker executes at most one task session at a time; it can retain several parked sessions without executing them.
@@ -149,7 +151,7 @@ Because a membership carries exactly one role, the local directory is also the r
 
 ## 5. Task Markdown document protocol (`task_md_file`)
 
-Each persisted message document is a `task_md_file` named `<task_id>_<seq_number>.md` (sequence number allocated by a sequence service starting at `1000000`), stored in MinIO under `s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`. There are no separate non-Markdown attachments.
+Each persisted message document is a `task_md_file` named `<task_id>_<seq_number>.md` (sequence number allocated by a sequence service starting at `1000000`), stored in MinIO under `s3://agent-bus/<project_name>/<module_name>/<role_name>/<task_id>/`. There are no separate non-Markdown attachments.
 
 | Field (`fields_in_md_file`) | Meaning |
 |---|---|
@@ -157,7 +159,8 @@ Each persisted message document is a `task_md_file` named `<task_id>_<seq_number
 | `project_id` | Globally unique project scope (`project-<uuid>`) |
 | `from` | Sender endpoint object: `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
 | `to` | Recipient endpoint object: `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}` |
-| `subject` | Human-readable document subject or task queue subject |
+| `task_id` | Task identity matching the file name and reservation |
+| `subject` | Human-readable document title |
 | `history` | Ordered array of prior `agent_msg` records for this task |
 | `content` | Markdown body after the YAML front matter |
 
@@ -166,6 +169,7 @@ Each persisted message document is a `task_md_file` named `<task_id>_<seq_number
 ```markdown
 ---
 trace_id: trace-001
+task_id: task-55555555-5555-4555-8555-555555555555
 project_id: project-11111111-1111-4111-8111-111111111111
 from:
   worker_id: worker-44444444-4444-4444-8444-444444444444
@@ -173,11 +177,12 @@ from:
 to:
   worker_id: worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
   role_id: role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb
-subject: t-task-55555555-5555-4555-8555-555555555555
+subject: Invoice PDF export plan
 history:
   - id: 66666666-6666-4666-8666-666666666666
     task_id: task-55555555-5555-4555-8555-555555555555
     trace_id: trace-001
+    message_type: request
     reply_to: t-task-55555555-5555-4555-8555-555555555555
     from:
       worker_id: worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
@@ -197,27 +202,18 @@ history:
 
 ### 6.1 Subjects
 
-```text
-c-<project_id>.<module_id>.<role_id>   # role_message_queue (listening queue)
-t-<task_id>                            # task_message_queue (per-task req/resp queue)
-registry.agent.register
-registry.agent.heartbeat
-registry.agent.unregister
-```
+Workers compete on a shared module-role consumer. A successful claim binds a worker to the task. The registry manages the task consumer and releases it after the terminal close event. The [transport mapping](05-messaging-nats.md#1-routing) converts logical `c-` and `t-` addresses to `c.` and `t.` subjects on JetStream.
 
-Messaging uses a **listening–dispatch pattern**:
-- **`role_message_queue` (`c-<project_id>.<module_id>.<role_id>`):** Workers for a module-role listen on this subject for incoming `agent_msg` requests.
-- **`task_message_queue` (`t-<task_id>`):** When a new task request arrives (no existing task matches), the handling agent/task creator creates a `task_message_queue` on `t-<task_id>` and handles subsequent request/response messages over `t-<task_id>`. Because `task_id` (`task-<uuid>`) is globally unique, no `project_id` is needed in the subject. When the task completes, the client sends an `agent_msg` with `"action": "close"` to release the runtime queue; messages and chat history remain persisted.
-
-Use Core NATS for ephemeral heartbeats or quick queries when message loss is acceptable; JetStream for durable `role_message_queue` and `task_message_queue` delivery.
+The examples below use one task and trace. The reply points to the request's `id` using `in_reply_to`. The request's `reply_to` determines where that reply is delivered. This explicit address survives restarts and leaves the native JetStream reply channel available for acknowledgments.
 
 ### 6.2 Initial request (`role_message_queue`)
 
-Subject: `c-project-11111111-1111-4111-8111-111111111111.module-22222222-2222-4222-8222-222222222222.role-33333333-3333-4333-8333-333333333333`
+Logical address `c-project-11111111-1111-4111-8111-111111111111.module-22222222-2222-4222-8222-222222222222.role-33333333-3333-4333-8333-333333333333`
 
 ```json
 {
   "id": "66666666-6666-4666-8666-666666666666",
+  "message_type": "request",
   "task_id": "task-55555555-5555-4555-8555-555555555555",
   "trace_id": "trace-001",
   "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
@@ -234,11 +230,13 @@ Subject: `c-project-11111111-1111-4111-8111-111111111111.module-22222222-2222-42
 
 ### 6.3 Task reply with Markdown document (`task_message_queue`)
 
-Subject: `t-task-55555555-5555-4555-8555-555555555555`
+Logical address `t-task-55555555-5555-4555-8555-555555555555`
 
 ```json
 {
   "id": "77777777-7777-4777-8777-777777777777",
+  "message_type": "response",
+  "in_reply_to": "66666666-6666-4666-8666-666666666666",
   "task_id": "task-55555555-5555-4555-8555-555555555555",
   "trace_id": "trace-001",
   "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
@@ -257,14 +255,14 @@ Subject: `t-task-55555555-5555-4555-8555-555555555555`
 }
 ```
 
-The message references `task_md_file` filenames (`<task_id>_<seq_number>.md`) in the optional `files` array rather than embedding large Markdown payloads. The recipient fetches those files from MinIO under `s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`.
+The message references `task_md_file` filenames (`<task_id>_<seq_number>.md`) in the optional `files` array rather than embedding large Markdown payloads. The recipient fetches those files from MinIO under `s3://agent-bus/<project_name>/<module_name>/<role_name>/<task_id>/`.
 
 ## 7. MinIO object layout
 
-Persisted task Markdown documents (`task_md_file`) live in the `agent_bus` bucket under `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (no leading `/`, using entity names for readability), where `<seq_number>` is allocated by a sequence service starting at `1000000`:
+Persisted task Markdown documents (`task_md_file`) live in the `agent-bus` bucket under `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md` (no leading `/`, using entity names for readability), where `<seq_number>` is allocated by a sequence service starting at `1000000`:
 
 ```text
-s3://agent_bus/
+s3://agent-bus/
 └── <project_name>/
     └── <module_name>/
         └── <role_name>/
@@ -273,40 +271,38 @@ s3://agent_bus/
                 └── <task_id>_1000001.md
 ```
 
-Each `task_md_file` contains `fields_in_md_file` (`trace_id`, `project_id`, `from`, `to`, `subject`, `history`, `content`). There are no separate non-Markdown attachments. Store checksums and sizes in registry metadata, prevent accidental overwrite (e.g. conditional writes where supported), and restrict object access by project. Do not store native agent session data or private memory in MinIO; keep `agent_session_id` in registry task metadata. Do not treat object storage as a live POSIX workspace.
+Each `task_md_file` contains `fields_in_md_file` (`trace_id`, `project_id`, `task_id`, `from`, `to`, `subject`, `history`, `content`). There are no separate non-Markdown attachments. Store checksums and sizes in registry metadata, prevent accidental overwrite (e.g. conditional writes where supported), and restrict object access by project. Do not store native agent session data or private memory in MinIO; keep `agent_session_id` in registry task metadata. Do not treat object storage as a live POSIX workspace.
 
 ## 8. End-to-end execution lifecycle
+
+The [live PoC](09-poc-and-testing.md#2-what-the-live-tests-exercise) uses one task throughout planning and review.
 
 ```mermaid
 sequenceDiagram
     participant M as Manager
-    participant S as MinIO (agent_bus)
-    participant R as Registry / Seq Service
-    participant N as NATS
+    participant R as Registry
+    participant N as JetStream
     participant P as Planner
-    M->>R: Allocate seq (1000000) & reserve task_md_file
-    M->>S: Upload <task_id>_1000000.md
-    M->>N: Publish agent_msg to c-<project_id>.<module_id>.<role_id>
-    N->>P: Deliver agent_msg (reply_to: t-<task_id>)
-    P->>N: Create/bind task_message_queue (t-<task_id>)
-    P->>S: Pull <task_id>_1000000.md into local task workspace
-    Note over P: Execute in <project_name>/<module_name>/<role_name>/<task_id>
-    P->>R: Allocate seq (1000001) & reserve task_md_file
-    P->>S: Upload <task_id>_1000001.md
-    P->>N: Publish reply agent_msg (files: [<task_id>_1000001.md]) to t-<task_id>
-    N->>M: Deliver reply on t-<task_id>
-    M->>N: Publish agent_msg (action: "close") to t-<task_id>
-    Note over N: Release runtime t-<task_id> queue; messages & files stay persisted
+    participant S as MinIO
+    participant V as Reviewer
+    M->>R: Create task for planner role
+    R->>N: Relay committed dispatch
+    N->>P: Deliver role request
+    P->>R: Claim task and reserve Markdown file
+    P->>S: Upload plan using signed PUT
+    P->>R: Publish plan and save session reference
+    P->>R: Send review request and park attempt
+    Note over R,P: Task waiting, worker slot available
+    V->>R: Read addressed request from inbox
+    V->>S: Fetch published plan using signed GET
+    V->>R: Reply with in_reply_to set to request ID
+    R->>N: Relay reply and bound dispatch
+    P->>R: Claim pending task for the same worker
+    R-->>P: Saved session reference and ordered responses
+    P->>R: Complete task
+    R->>N: Relay close event and release task consumer
+    M->>R: Read completed task and message history
 ```
-
-1. Register agents and discover their project/module roles.
-2. Create requirement document and durable task request.
-3. Deliver request through JetStream.
-4. Pull required documents into the local workspace.
-5. Execute the local task using independent tools and models.
-6. Prepare and upload only the results intended for collaboration.
-7. Validate and register the result metadata and dependencies.
-8. Publish notifications through NATS; recipients resolve and pull the result on demand.
 
 ### Reliability
 
@@ -418,4 +414,4 @@ A harness SDK may keep a task's conversation across turns, but must not reuse it
 - PostgreSQL: https://www.postgresql.org/docs/
 - S3 API: https://docs.aws.amazon.com/AmazonS3/latest/API/Welcome.html
 
-**Resume point:** Start with the canonical entity schema (`doc/schema/entities.schema.json`), prefixed-UUID identifiers, listening-dispatch NATS queues (`c-<project_id>.<module_id>.<role_id>` and `t-<task_id>` with `action: "close"`), `agent_msg`, and `task_md_file` storage in MinIO `agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/`.
+**Resume point:** Start with the canonical entity schema (`doc/schema/entities.schema.json`), prefixed-UUID identifiers, listening-dispatch NATS queues (`c-<project_id>.<module_id>.<role_id>` and `t-<task_id>` with `action: "close"`), `agent_msg`, and `task_md_file` storage in MinIO `agent-bus/<project_name>/<module_name>/<role_name>/<task_id>/`.

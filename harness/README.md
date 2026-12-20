@@ -2,7 +2,7 @@
 
 Install alongside the Python SDK (`pip install -e ./sdk/python -e ./harness`). Run `agentbus-runner` with the worker environment described in the [root README](../README.md). The runner is the SDK process serving that worker. It opens a loopback MCP endpoint with a random token for each attempt, starts the bundled stub in a separate process, and closes the endpoint when that attempt ends. The subprocess receives the task endpoint and token, with no inherited registry or NATS credentials.
 
-The endpoint exposes task context, pinned inputs, output publication, progress, failure, and lineage. It has no tools for polling, claiming, acknowledging, or completing work. The runner decides completion from the registry's recorded result. The stub can publish, exit without output, or hang to exercise retry and process cleanup behavior.
+The endpoint exposes task context, task file names, Markdown publication, progress, failure and the message history embedded in each file. It has no tools for polling, claiming, acknowledging, or completing work. The runner decides completion from the registry's recorded result. The stub can publish, exit without output, or hang to exercise retry and process cleanup behavior.
 
 ## Standalone OpenCode (PoC)
 
@@ -18,8 +18,7 @@ agentbus-runner --harness opencode --opencode-bin /path/to/opencode \
 
 Use `--api-format responses` for a gateway implementing the OpenAI Responses API.
 The runner generates the OpenCode configuration and renders the SDK's role skills
-as instructions. It starts a fresh standalone process from the task's `doc/`
-directory, gives it a temporary home, and connects it to the task-scoped MCP
+as instructions. It starts a fresh standalone process from the task workspace, gives it a temporary home, and connects it to the task-scoped MCP
 endpoint. Model and MCP credentials are passed in the child environment, not on
 the command line. The runner does not log the model transcript.
 

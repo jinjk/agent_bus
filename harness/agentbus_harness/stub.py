@@ -25,14 +25,14 @@ async def run() -> None:
             async with ClientSession(read, write) as session:
                 await session.initialize()
                 task = (await session.call_tool("get_task")).structuredContent
-                ref = task["inputs"][0]
+                file_name = task["files"][0]
                 source = await session.call_tool(
-                    "pull_document", {"doc_id": ref["id"], "revision": ref["revision"]}
+                    "pull_document", {"file_name": file_name}
                 )
                 if source.isError:
                     raise RuntimeError("Unable to pull task input")
                 Path("plan.md").write_text(
-                    f"# Stub result\n\nReviewed {ref['id']}:{ref['revision']}.\n"
+                    f"# Stub result\n\nReviewed {file_name}.\n"
                 )
                 result = await session.call_tool(
                     "publish_result",

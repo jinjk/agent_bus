@@ -3,7 +3,7 @@
 Source: [agent-message-bus-design.md](agent-message-bus-design.md) (baseline v0.2).
 This plan turns the design into buildable work. Each component has its own file.
 
-See [implementation status](status.md) for what is runnable and [change plans](../tasks/changes/README.md) for upcoming work.
+See [implementation status](status.md) for what is runnable and [change plans](../tasks/changes/README.md) for upcoming work. Start with [Running tests](09-poc-and-testing.md#1-running-tests) to verify a change locally.
 
 | File | Component |
 |---|---|
@@ -27,7 +27,7 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 | D1 | ID allocation | Globally unique prefixed UUIDs for all core entities: `project-<uuid>`, `module-<uuid>`, `role-<uuid>`, `worker-<uuid>`, `task-<uuid>`. Message IDs (`agent_msg.id`) are UUIDs. Task Markdown files are named `<task_id>_<seq_number>.md`, where `<seq_number>` is allocated by a sequence service starting at `1000000`. |
 | D2 | Revision concurrency | Optimistic. Sequential `<seq_number>` allocation (starting at `1000000`) orders immutable `task_md_file` documents per task without overwriting prior files. |
 | D3 | Endpoint addressing | `from` and `to` on `agent_msg` and `task_md_file` are structured endpoint objects: `{"role_id": "role-<uuid>", "worker_id"?: "worker-<uuid>"}`. `role_id` is required; `worker_id` identifies a concrete worker instance when known. |
-| D4 | Queue routing | Listening-dispatch pattern: `role_message_queue` (`c-<project_id>.<module_id>.<role_id>`) receives incoming requests; when a new task arrives, the handling agent creates a `task_message_queue` (`t-<task_id>`) and handles subsequent request/reply messages via `t-<task_id>` using `reply_to`. |
+| D4 | Queue routing | Workers compete on the logical role address `c-<project_id>.<module_id>.<role_id>`. On claim, the registry provisions a consumer for `t-<task_id>`. Workers recover addressed messages and bound dispatches through the registry inbox. |
 | D5 | Must results belong to a task? | Yes, except root requirements. A human/manager root requirement is created via `POST /projects/{id}/requirements`, which creates a trace plus an implicit root task of kind `root` (already completed). |
 | D6 | Fan-in / dependencies | Tasks carry `task_inputs` (required document refs). The registry holds a task in `created` until all inputs are published, then moves it to `pending` and emits the request. The bus does not enforce this. |
 | D7 | Downstream delegation | Any agent with the `task.create` permission delegates by creating a task. Completion goes to the requester; routing onward is a separate create-task call. `delegation_depth` is limited (default 5, per-project config). |
@@ -39,8 +39,10 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 | D13 | Agent harness integration | [OpenCode is the first planned real adapter](../tasks/changes/opencode-harness-adapter.md). Harnesses are driven by a runner built on the SDK; the model reaches the platform only through a task-scoped MCP server and never through the bus. The runner decides completion from registry state. Role instructions and configured skills are made available to the harness; each new task gets its own conversation (07 §3). |
 | D14 | Worker sessions and rechecks | A bound task retains its worker and its own session. One task executes at a time per worker; a recheck parks that session and releases the slot. A reply is routed by task ID and queues resumption. A replacement runner for the same worker can recover recorded history. Role status lists each worker and its tasks. See the [design](agent-message-bus-design.md#44-worker-sessions-and-rechecks-planned) and [implemented scope](status.md). |
 | D15 | Module hierarchy | `project -> module -> role -> worker -> task <--> agent_session_id`. A module groups roles within a project. A `worker` is a concrete instance of a `role` carrying `project_id`, `module_id`, `role_id`, and `workspace_path`. See [target terminology](agent-message-bus-design.md#target-terminology). |
-| D16 | Role skills and task workspace | Repository `templates/` supplies role skills initially, with module-role and role-specific overrides. Each worker uses `workspace_path: <project_name>/<module_name>/<role_name>`, and each task uses `<worker.workspace_path>/<task_id>`. MinIO (`agent_bus` bucket) stores persisted `task_md_file` documents at `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`, not the live workspace. |
-| D17 | Listening-dispatch queues | Role listening queue subject is `c-<project_id>.<module_id>.<role_id>`. When a new task arrives, the agent creates a per-task queue `t-<task_id>` (globally unique `task-<uuid>`, so no project ID is needed) and conducts task req/resp on it. On task completion, the client sends a close message to release the runtime queue while preserving persisted messages and history. |
+| D16 | Role skills and task workspace | Repository `templates/` supplies role skills initially, with module-role and role-specific overrides. Each worker uses `workspace_path: <project_name>/<module_name>/<role_name>`, and each task uses `<worker.workspace_path>/<task_id>`. MinIO (`agent-bus` bucket) stores persisted `task_md_file` documents at `<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`, not the live workspace. |
+| D17 | Logical and wire subjects | The registry translates logical addresses to NATS subjects with separate tokens. The stream filters are `c.*.*.*` and `t.*`. A terminal close event releases the task consumer and retains history. See [routing](05-messaging-nats.md). |
+| D18 | [Durable conversations](../tasks/done/durable-conversations.md) | `trace_id` groups the workflow, `task_id` identifies a conversation, `in_reply_to` matches one request and `reply_to` selects the return address. A wait releases the worker until the replies arrive. |
+| D19 | [Test isolation](../tasks/done/test-run-isolation.md) | Unit tests use local fixtures. Integration tests share one newly seeded Compose stack per pytest session. The next run clears any previous test state. |
 
 ## 2. Repository layout
 
@@ -48,13 +50,13 @@ Each is cheap to revisit because it is isolated behind the registry API or the s
 agent_bus/
 ├── doc/
 │   ├── design/              # architecture, component designs, implementation status
-│   ├── schema/              # canonical entity and message schema (entities.yml, entities.schema.json)
+│   ├── schema/              # canonical entity and message schema (entities.schema.json, entities.mmd)
 │   └── tasks/
 │       ├── changes/         # active change plans
 │       └── done/            # completed change plans
 ├── deploy/                  # docker-compose, nats.conf, minio bootstrap, .env.example
 ├── schemas/                 # JSON Schema 2020-12 + conformance vectors (shared by all languages)
-│   ├── entities.schema.json # canonical entity, queue, agent_msg, and task_md_file schema
+│   ├── entities.schema.json # generated copy of doc/schema/entities.schema.json
 │   └── vectors/{valid,invalid}/
 ├── registry/                # Go module
 │   ├── cmd/registryd/
@@ -65,6 +67,8 @@ agent_bus/
 │   ├── python/              # reference implementation
 │   ├── go/
 │   └── java/
+├── scripts/testenv.py       # disposable integration stack
+├── tests/integration/      # session fixture and live tests
 ├── harness/                 # agentbus-runner, agentbus-mcp, per-harness adapters (Python, on the SDK)
 └── examples/poc/            # manager / planner / reviewer demo agents
 ```

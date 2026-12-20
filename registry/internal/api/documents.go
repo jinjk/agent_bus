@@ -11,9 +11,10 @@ import (
 )
 
 // taskMdFileKey builds the MinIO parent_dir, file_name, and full object key for a task_md_file:
-//   parent_dir: <project_name>/<module_name>/<role_name>/<task_id> (no leading '/')
-//   file_name:  <task_id>_<seq_number>.md (seq_number >= 1000000)
-//   objectKey:  <parent_dir>/<file_name>
+//
+//	parent_dir: <project_name>/<module_name>/<role_name>/<task_id> (no leading '/')
+//	file_name:  <task_id>_<seq_number>.md (seq_number >= 1000000)
+//	objectKey:  <parent_dir>/<file_name>
 func taskMdFileKey(projectName, moduleName, roleName, taskID string, seq int64) (parentDir, fileName, objectKey string, err error) {
 	for _, seg := range []string{projectName, moduleName, roleName} {
 		if err = protocol.ValidatePathSegment(seg); err != nil {
@@ -196,11 +197,29 @@ func (s *Server) publishTaskMdFile(q *Request) (any, int, error) {
 	if err != nil {
 		return nil, 0, problem(422, "InvalidDocument", err.Error())
 	}
+	if text(fields, "task_id") != taskID || !strings.HasPrefix(fileName, taskID+"_") || !strings.HasSuffix(text(r, "parent_dir"), "/"+taskID) {
+		return nil, 0, problem(422, "IdentityMismatch", "task_id mismatch")
+	}
 	if text(fields, "project_id") != q.Project {
 		return nil, 0, problem(422, "IdentityMismatch", "project_id mismatch")
 	}
-	if fromMap, ok := fields["from"].(map[string]any); !ok || text(fromMap, "role_id") != q.Role {
+	if fromMap, ok := fields["from"].(map[string]any); !ok || text(fromMap, "role_id") != q.Role || (text(fromMap, "worker_id") != "" && text(fromMap, "worker_id") != q.Agent) {
 		return nil, 0, problem(422, "IdentityMismatch", "from.role_id mismatch")
+	}
+	if q.Body["final_attempt"] != nil {
+		task, err := s.loadTask(q, taskID)
+		if err != nil {
+			return nil, 0, err
+		}
+		if err = s.active(q, task, num(q.Body, "final_attempt", 0)); err != nil {
+			return nil, 0, err
+		}
+		if task["result_file_name"] != nil {
+			return nil, 0, problem(409, "ResultAlreadyPublished", "final file already recorded")
+		}
+		if _, err = q.Tx.Exec(q.Ctx, `UPDATE tasks SET result_file_name=$3 WHERE project_id=$1 AND task_id=$2`, q.Project, taskID, fileName); err != nil {
+			return nil, 0, err
+		}
 	}
 	fieldsJSON, _ := json.Marshal(fields)
 	_, err = q.Tx.Exec(q.Ctx, `

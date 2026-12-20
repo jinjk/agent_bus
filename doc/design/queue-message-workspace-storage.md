@@ -1,6 +1,8 @@
 # Queue subjects, message format, task workspace, and artifact layout
 
-Working notes for four areas of the design:
+These are historical working notes. For the implemented design, see the [v2 protocol](04-protocol-schemas.md), [routing rules](05-messaging-nats.md) and [verification record](../tasks/done/durable-conversations.md).
+
+The notes cover four areas of the design.
 
 1. [Queue subjects](#1-queue-subjects) for role and task delivery
 2. [Queue message format](#2-queue-message-format)
@@ -82,7 +84,7 @@ The IDs below are illustrative. `manager-1` publishes requirement `M1:R1` and cr
 
 ### How it works now
 
-Every message is one JSON envelope, validated against [envelope.v1.json](../../schemas/envelope.v1.json) when emitted and when received, and limited to 64 KiB. A first delivery of `TASK-2` looks like this:
+Every message is one JSON envelope, validated against the former `schemas/envelope.v1.json` when emitted and when received, and limited to 64 KiB. A first delivery of `TASK-2` looks like this:
 
 ```json
 {
@@ -117,7 +119,7 @@ Every message is one JSON envelope, validated against [envelope.v1.json](../../s
 | `document` | For a request, the first input only. All inputs are in `payload.input_refs`. |
 | `attempt` | The number of attempts started before this delivery: 0 for the first. The claim is rejected if this delivery is no longer the current one. |
 | `in_reply_to` | Omitted on requests. Completions, failures, and recheck questions name the request delivery they answer; a recheck reply names the question. |
-| `payload` | Type-specific, one schema per type in [schemas/events/](../../schemas/events). |
+| `payload` | Type-specific, one schema per type in the former `schemas/events/`. |
 
 The envelope is a notification, not the task record. The SDK uses `type`, `project_id`, `module_id`, `to`, `task_id`, and `message_id`, then reads the subject, description, inputs, and deadline from `GET …/tasks/{id}`. The task description is never on the wire. The only NATS header is `Nats-Msg-Id`.
 

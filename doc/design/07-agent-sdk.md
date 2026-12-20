@@ -39,11 +39,11 @@ Each transport adapter has an interface and an in-memory fake, so handler code a
 - Typed methods per endpoint (generated from `openapi.yaml`). Automatic `Idempotency-Key` on mutations (stable across the SDK's own retries). Retry with jittered backoff on 5xx/429/network errors only. Maps problem+json to typed exceptions (`StaleBase`, `NotPublished`, `Forbidden`, `ChecksumMismatch`, `LeaseConflict`…).
 
 ### 2.4 BusClient
-- Listens on the worker's `role_message_queue` (`c-<project_id>.<module_id>.<role_id>`) for incoming `agent_msg` requests. When a new task arrives, creates/binds the per-task `task_message_queue` (`t-<task_id>`) and conducts subsequent task req/resp via `t-<task_id>` (`reply_to`). Releases the runtime `t-<task_id>` queue on receiving the close message after task completion, while messages and chat history remain persisted.
-- BusClient is internal to the runtime. Handler code, and in particular a model inside a harness, never sees subjects, acks or leases.
+
+The worker pulls the shared role consumer, claims eligible work through the registry and polls its inbox for addressed messages and pending bound tasks. The registry manages the task consumer and publishes application traffic. See [routing](05-messaging-nats.md) and the [durable request API](#durable-request-and-reply-api-v2).
 
 ### 2.5 ArtifactClient
-- Presigned PUT/GET over HTTPS for `task_md_file` objects in MinIO (`s3://agent_bus/<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`), sha256 verification on download, local cache keyed by sha256.
+- Presigned PUT/GET over HTTPS for `task_md_file` objects in MinIO (`s3://agent-bus/<project_name>/<module_name>/<role_name>/<task_id>/<task_id>_<seq_number>.md`), sha256 verification on download, local cache keyed by sha256.
 
 ### 2.6 Workspace manager
 - Worker workspace path: `worker.workspace_path = <project_name>/<module_name>/<role_name>` (uses entity names for readability).
@@ -213,3 +213,26 @@ Documents are untrusted, and here they are read by a model that can run tools, s
 - [ ] Sandbox profile and tool allowlist for unattended runs (M7)
 
 **Done when:** the design §9 snippet runs end to end against the local stack, and killing the worker at any line of the handler leads to a single correct published result after redelivery. For M5b: the same holds when the handler is the harness runner with the stub harness, including a harness that exits without publishing and one that hangs.
+
+## Durable request and reply API (v2)
+
+Use `TaskContext.request` for one request or `request_many` for a batch. Both park the attempt and return wait records. Return from the handler immediately afterward. The SDK invokes the handler again with a new attempt, the persisted session reference, and ordered `responses`. A Python stack or external harness process is never serialized.
+
+```python
+@planner.task(planner_role)
+async def plan(ctx):
+    if not ctx.responses:
+        await ctx.set_session("review-" + ctx.task_id)
+        await ctx.request("Approve?", to=reviewer_endpoint, timeout=600)
+        return
+    await ctx.publish_result(subject="Review", content=ctx.responses[0].content, final=True)
+
+async def approve(message):
+    await reviewer.reply(message, "Approved", key="review-" + message.id)
+
+reviewer.events["request"] = approve
+```
+
+Use `final=True` when the file is the final result. After the handler returns, the SDK completes the active attempt. If the worker loses its lease after that publication, the next attempt can reuse the recorded result. Omit the flag for an intermediate plan that still needs review. See the [demo](../../examples/poc/demo.py).
+
+The SDK uses `Agent.request` for HTTP operations. Use `Agent.reply` to answer an inbox message or `TaskContext.reply` to answer the current dispatch. A manual consumer can call `Agent.inbox()` and `Agent.acknowledge(message_id)`. The registry matches the stored request ID and endpoint even if a worker restarts.

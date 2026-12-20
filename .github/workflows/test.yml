@@ -25,10 +25,4 @@ jobs:
           python-version: '3.12'
       - run: pip install -e './sdk/python[test]' -e ./harness
       - run: python -m pytest -q harness/tests
-      - run: make up seed
-      - run: make test-integration
-      - run: make test-outage
-      - if: failure()
-        run: docker compose --env-file deploy/.env -f deploy/docker-compose.yml logs --no-color
-      - if: always()
-        run: make down
+      - run: make test-fresh

@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://agentbus.local/schemas/entities.schema.json",
-  "title": "Agent Bus Entity & Messaging Schema",
-  "description": "Canonical data structure definitions for Agent Bus entities, NATS queue subjects, agent messages (replacing envelope.v1), and persisted task Markdown files (replacing document.frontmatter.v1; no attachments).",
+  "title": "Agent Bus entity and messaging contracts v2",
+  "description": "One or more named logical records. API responses may add operational metadata.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -32,6 +32,15 @@
     },
     "task": {
       "$ref": "#/$defs/task"
+    },
+    "schema_version": {
+      "const": "2.0"
+    },
+    "message_wait": {
+      "$ref": "#/$defs/message_wait"
+    },
+    "message_delivery": {
+      "$ref": "#/$defs/message_delivery"
     }
   },
   "$defs": {
@@ -67,12 +76,12 @@
     },
     "role_queue_subject": {
       "type": "string",
-      "description": "NATS subject for a module-role listening queue: c-<project_id>.<module_id>.<role_id>.",
+      "description": "Logical NATS address for a module-role listening queue: c-<project_id>.<module_id>.<role_id>.",
       "pattern": "^c-project-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.module-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\\.role-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "task_queue_subject": {
       "type": "string",
-      "description": "NATS subject for a per-task message queue: t-<task_id>. Task IDs are globally unique so no project_id prefix is needed.",
+      "description": "Logical NATS address for a per-task message queue: t-<task_id>. Task IDs are globally unique so no project_id prefix is needed.",
       "pattern": "^t-task-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
     },
     "queue_subject": {
@@ -109,44 +118,61 @@
     },
     "role_message_queue": {
       "type": "object",
-      "description": "Listening-dispatch queue for a module role. Agents listen on the role subject for incoming requests; when a new task arrives with no matching existing task, the agent creates a task_message_queue and handles subsequent req/resp over the task subject.",
       "additionalProperties": false,
       "required": [
         "subject",
-        "message"
+        "project_id",
+        "module_id",
+        "role_id"
       ],
       "properties": {
         "subject": {
           "$ref": "#/$defs/role_queue_subject"
         },
-        "message": {
-          "$ref": "#/$defs/agent_msg"
+        "project_id": {
+          "$ref": "#/$defs/project_id"
+        },
+        "module_id": {
+          "$ref": "#/$defs/module_id"
+        },
+        "role_id": {
+          "$ref": "#/$defs/role_id"
         }
       }
     },
     "task_message_queue": {
       "type": "object",
-      "description": "Per-task runtime message queue created by the handling agent/task creator and released upon receiving a close message after task completion. Messages and chat history remain persisted; only the runtime queue resource is destroyed.",
       "additionalProperties": false,
       "required": [
         "subject",
-        "message"
+        "task_id",
+        "status"
       ],
       "properties": {
         "subject": {
           "$ref": "#/$defs/task_queue_subject"
         },
-        "message": {
-          "$ref": "#/$defs/agent_msg"
+        "task_id": {
+          "$ref": "#/$defs/task_id"
         },
-        "desc": {
-          "type": "string"
+        "status": {
+          "type": "string",
+          "enum": [
+            "active",
+            "closed"
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "closed_at": {
+          "$ref": "#/$defs/timestamp"
         }
       }
     },
     "agent_msg": {
       "type": "object",
-      "description": "Primary wire message format for agent communication (replaces envelope.v1).",
+      "description": "Persisted wire message. in_reply_to identifies the direct parent, reply_to selects the next reply destination.",
       "additionalProperties": false,
       "required": [
         "id",
@@ -165,8 +191,7 @@
           "$ref": "#/$defs/task_id"
         },
         "trace_id": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/trace_id"
         },
         "reply_to": {
           "$ref": "#/$defs/queue_subject",
@@ -193,75 +218,79 @@
           "description": "Optional list of task_md_file filenames (<task_id>_<seq_number>.md) associated with this message.",
           "items": {
             "$ref": "#/$defs/task_md_file_name"
+          },
+          "uniqueItems": true
+        },
+        "in_reply_to": {
+          "$ref": "#/$defs/uuid"
+        },
+        "message_type": {
+          "$ref": "#/$defs/message_type"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "if": {
+        "required": [
+          "message_type"
+        ],
+        "properties": {
+          "message_type": {
+            "const": "response"
           }
         }
+      },
+      "then": {
+        "required": [
+          "in_reply_to"
+        ]
       }
     },
     "task_md_file": {
       "type": "object",
-      "description": "Persisted Markdown message document stored in MinIO under the agent_bus bucket base path (replaces document.frontmatter.v1; no separate attachments exist).",
+      "description": "Persisted Markdown under the configured MinIO bucket. One body, no separate attachments.",
       "additionalProperties": false,
       "required": [
         "file_name",
         "parent_dir",
         "storage",
-        "fields_in_md_file"
+        "fields_in_md_file",
+        "task_id"
       ],
       "properties": {
         "file_name": {
           "$ref": "#/$defs/task_md_file_name"
         },
         "parent_dir": {
-          "type": "string",
-          "description": "Relative directory key under the agent_bus MinIO bucket (no leading slash) using entity names for readability: <project_name>/<module_name>/<role_name>/<task_id>.",
-          "pattern": "^[^/]+/[^/]+/[^/]+/task-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+          "$ref": "#/$defs/task_workspace_path"
         },
         "storage": {
           "type": "string",
           "const": "minio",
-          "description": "Backing object store; objects live in the agent_bus bucket at <parent_dir>/<file_name>."
+          "description": "MinIO object at <parent_dir>/<file_name> in the configured bucket.",
+          "default": "minio"
         },
         "fields_in_md_file": {
-          "type": "object",
-          "description": "Structured metadata and body fields rendered inside the Markdown file.",
-          "additionalProperties": false,
+          "$ref": "#/$defs/task_md_fields",
           "required": [
-            "trace_id",
-            "project_id",
-            "from",
-            "to",
-            "subject",
-            "history",
-            "content"
-          ],
-          "properties": {
-            "trace_id": {
-              "type": "string",
-              "minLength": 1
-            },
-            "project_id": {
-              "$ref": "#/$defs/project_id"
-            },
-            "from": {
-              "$ref": "#/$defs/endpoint"
-            },
-            "to": {
-              "$ref": "#/$defs/endpoint"
-            },
-            "subject": {
-              "type": "string",
-              "minLength": 1
-            },
-            "history": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/agent_msg"
-              }
-            },
-            "content": {
-              "type": "string"
-            }
-          }
+            "task_id"
+          ]
+        },
+        "task_id": {
+          "$ref": "#/$defs/task_id"
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1048576
+        },
+        "checksum_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "published_at": {
+          "$ref": "#/$defs/timestamp"
         }
       }
     },
@@ -279,8 +308,7 @@
           "$ref": "#/$defs/project_id"
         },
         "name": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/path_segment"
         },
         "creator": {
           "type": "string",
@@ -306,8 +334,7 @@
           "$ref": "#/$defs/module_id"
         },
         "name": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/path_segment"
         },
         "creator": {
           "type": "string",
@@ -334,8 +361,7 @@
           "$ref": "#/$defs/role_id"
         },
         "name": {
-          "type": "string",
-          "minLength": 1
+          "$ref": "#/$defs/path_segment"
         },
         "description": {
           "type": "string"
@@ -372,9 +398,7 @@
           "$ref": "#/$defs/project_id"
         },
         "workspace_path": {
-          "type": "string",
-          "description": "Worker workspace path using entity names for readability: <project_name>/<module_name>/<role_name>.",
-          "pattern": "^[^/]+/[^/]+/[^/]+$"
+          "$ref": "#/$defs/worker_workspace_path"
         }
       }
     },
@@ -385,8 +409,11 @@
         "id",
         "name",
         "role_id",
-        "worker_id",
-        "workspace_path"
+        "workspace_path",
+        "project_id",
+        "module_id",
+        "trace_id",
+        "status"
       ],
       "properties": {
         "id": {
@@ -409,13 +436,209 @@
           "$ref": "#/$defs/worker_id"
         },
         "workspace_path": {
-          "type": "string",
-          "description": "Task workspace path: <worker.workspace_path>/<task_id>.",
-          "pattern": "^[^/]+/[^/]+/[^/]+/task-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+          "$ref": "#/$defs/task_workspace_path"
         },
         "agent_session_id": {
           "type": "string",
           "minLength": 1
+        },
+        "project_id": {
+          "$ref": "#/$defs/project_id"
+        },
+        "module_id": {
+          "$ref": "#/$defs/module_id"
+        },
+        "trace_id": {
+          "$ref": "#/$defs/trace_id"
+        },
+        "description": {
+          "type": "string"
+        },
+        "status": {
+          "$ref": "#/$defs/task_status"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "updated_at": {
+          "$ref": "#/$defs/timestamp"
+        }
+      },
+      "if": {
+        "properties": {
+          "status": {
+            "enum": [
+              "running",
+              "waiting"
+            ]
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "worker_id"
+        ]
+      }
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(?:\\.\\d+)?(?:Z|[+-]\\d{2}:\\d{2})$"
+    },
+    "trace_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "task_status": {
+      "type": "string",
+      "enum": [
+        "pending",
+        "running",
+        "waiting",
+        "completed",
+        "failed",
+        "cancelled"
+      ]
+    },
+    "message_type": {
+      "type": "string",
+      "enum": [
+        "request",
+        "response",
+        "notification",
+        "error"
+      ]
+    },
+    "path_segment": {
+      "type": "string",
+      "pattern": "^(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)$",
+      "maxLength": 255,
+      "description": "One NFC segment, up to 255 UTF-8 bytes. Runtime verifies normalization and byte length."
+    },
+    "worker_workspace_path": {
+      "type": "string",
+      "pattern": "^(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)/(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)/(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)$"
+    },
+    "task_workspace_path": {
+      "type": "string",
+      "pattern": "^(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)/(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)/(?:[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.[^./\\\\\\x00\\r\\n][^/\\\\\\x00\\r\\n]*|\\.\\.[^/\\\\\\x00\\r\\n]+)/task-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "message_delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "subject",
+        "message"
+      ],
+      "properties": {
+        "subject": {
+          "$ref": "#/$defs/queue_subject"
+        },
+        "message": {
+          "$ref": "#/$defs/agent_msg"
+        }
+      }
+    },
+    "message_wait": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "task_id",
+        "request_message_id",
+        "status",
+        "expected_message_type",
+        "created_at"
+      ],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "task_id": {
+          "$ref": "#/$defs/task_id"
+        },
+        "request_message_id": {
+          "$ref": "#/$defs/uuid"
+        },
+        "worker_id": {
+          "$ref": "#/$defs/worker_id"
+        },
+        "agent_session_id": {
+          "type": "string"
+        },
+        "expected_message_type": {
+          "const": "response"
+        },
+        "expected_from": {
+          "$ref": "#/$defs/endpoint"
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "waiting",
+            "matched",
+            "expired",
+            "cancelled"
+          ]
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "expires_at": {
+          "$ref": "#/$defs/timestamp"
+        },
+        "response_message_id": {
+          "$ref": "#/$defs/uuid"
+        }
+      }
+    },
+    "task_md_fields": {
+      "type": "object",
+      "description": "Parsed Markdown. Legacy files may omit task_id. New publications require it.",
+      "additionalProperties": false,
+      "required": [
+        "trace_id",
+        "project_id",
+        "from",
+        "to",
+        "subject",
+        "history",
+        "content"
+      ],
+      "properties": {
+        "trace_id": {
+          "$ref": "#/$defs/trace_id"
+        },
+        "project_id": {
+          "$ref": "#/$defs/project_id"
+        },
+        "from": {
+          "$ref": "#/$defs/endpoint"
+        },
+        "to": {
+          "$ref": "#/$defs/endpoint"
+        },
+        "subject": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable document title."
+        },
+        "history": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/agent_msg"
+          },
+          "description": "Ordered selection of prior messages for this task, oldest first. Entire front matter must fit 64 KiB."
+        },
+        "content": {
+          "type": "string",
+          "description": "Decoded Markdown body. Never write this key in YAML."
+        },
+        "task_id": {
+          "$ref": "#/$defs/task_id"
+        },
+        "created_at": {
+          "$ref": "#/$defs/timestamp"
         }
       }
     }
@@ -457,26 +680,78 @@
         "role_id": "role-33333333-3333-4333-8333-333333333333",
         "worker_id": "worker-44444444-4444-4444-8444-444444444444",
         "workspace_path": "billing-platform/invoicing/planner/task-55555555-5555-4555-8555-555555555555",
-        "agent_session_id": "sess-99999999"
+        "agent_session_id": "sess-99999999",
+        "project_id": "project-11111111-1111-4111-8111-111111111111",
+        "module_id": "module-22222222-2222-4222-8222-222222222222",
+        "trace_id": "trace-001",
+        "status": "running"
       },
       "role_message_queue": {
         "subject": "c-project-11111111-1111-4111-8111-111111111111.module-22222222-2222-4222-8222-222222222222.role-33333333-3333-4333-8333-333333333333",
-        "message": {
-          "id": "66666666-6666-4666-8666-666666666666",
-          "task_id": "task-55555555-5555-4555-8555-555555555555",
+        "project_id": "project-11111111-1111-4111-8111-111111111111",
+        "module_id": "module-22222222-2222-4222-8222-222222222222",
+        "role_id": "role-33333333-3333-4333-8333-333333333333"
+      },
+      "task_message_queue": {
+        "subject": "t-task-55555555-5555-4555-8555-555555555555",
+        "task_id": "task-55555555-5555-4555-8555-555555555555",
+        "status": "active"
+      },
+      "task_md_file": {
+        "file_name": "task-55555555-5555-4555-8555-555555555555_1000000.md",
+        "parent_dir": "billing-platform/invoicing/planner/task-55555555-5555-4555-8555-555555555555",
+        "storage": "minio",
+        "fields_in_md_file": {
           "trace_id": "trace-001",
-          "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
+          "project_id": "project-11111111-1111-4111-8111-111111111111",
           "from": {
+            "worker_id": "worker-44444444-4444-4444-8444-444444444444",
+            "role_id": "role-33333333-3333-4333-8333-333333333333"
+          },
+          "to": {
             "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
           },
-          "to": {
-            "role_id": "role-33333333-3333-4333-8333-333333333333"
-          },
-          "content": "Create an implementation plan for invoice PDF export."
-        }
+          "subject": "Implementation plan",
+          "history": [
+            {
+              "id": "66666666-6666-4666-8666-666666666666",
+              "task_id": "task-55555555-5555-4555-8555-555555555555",
+              "trace_id": "trace-001",
+              "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
+              "from": {
+                "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+              },
+              "to": {
+                "role_id": "role-33333333-3333-4333-8333-333333333333"
+              },
+              "content": "Create an implementation plan for invoice PDF export.",
+              "message_type": "request"
+            }
+          ],
+          "content": "# Plan\n\n1. Add PDF renderer.\n2. Wire export endpoint.",
+          "task_id": "task-55555555-5555-4555-8555-555555555555"
+        },
+        "task_id": "task-55555555-5555-4555-8555-555555555555"
       },
-      "task_message_queue": {
+      "schema_version": "2.0",
+      "agent_msg": {
+        "id": "66666666-6666-4666-8666-666666666666",
+        "task_id": "task-55555555-5555-4555-8555-555555555555",
+        "trace_id": "trace-001",
+        "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
+        "from": {
+          "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+        },
+        "to": {
+          "role_id": "role-33333333-3333-4333-8333-333333333333"
+        },
+        "content": "Create an implementation plan for invoice PDF export.",
+        "message_type": "request"
+      },
+      "message_delivery": {
         "subject": "t-task-55555555-5555-4555-8555-555555555555",
         "message": {
           "id": "77777777-7777-4777-8777-777777777777",
@@ -494,45 +769,18 @@
           "content": "Implementation plan is ready.",
           "files": [
             "task-55555555-5555-4555-8555-555555555555_1000000.md"
-          ]
-        },
-        "desc": "Task message queue created by the handling agent and released after task completion."
-      },
-      "task_md_file": {
-        "file_name": "task-55555555-5555-4555-8555-555555555555_1000000.md",
-        "parent_dir": "billing-platform/invoicing/planner/task-55555555-5555-4555-8555-555555555555",
-        "storage": "minio",
-        "fields_in_md_file": {
-          "trace_id": "trace-001",
-          "project_id": "project-11111111-1111-4111-8111-111111111111",
-          "from": {
-            "worker_id": "worker-44444444-4444-4444-8444-444444444444",
-            "role_id": "role-33333333-3333-4333-8333-333333333333"
-          },
-          "to": {
-            "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-          },
-          "subject": "t-task-55555555-5555-4555-8555-555555555555",
-          "history": [
-            {
-              "id": "66666666-6666-4666-8666-666666666666",
-              "task_id": "task-55555555-5555-4555-8555-555555555555",
-              "trace_id": "trace-001",
-              "reply_to": "t-task-55555555-5555-4555-8555-555555555555",
-              "from": {
-                "worker_id": "worker-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-                "role_id": "role-bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-              },
-              "to": {
-                "role_id": "role-33333333-3333-4333-8333-333333333333"
-              },
-              "content": "Create an implementation plan for invoice PDF export."
-            }
           ],
-          "content": "# Plan\n\n1. Add PDF renderer.\n2. Wire export endpoint."
+          "message_type": "response",
+          "in_reply_to": "66666666-6666-4666-8666-666666666666"
         }
       }
     }
-  ]
+  ],
+  "minProperties": 1,
+  "not": {
+    "required": [
+      "schema_version"
+    ],
+    "maxProperties": 1
+  }
 }

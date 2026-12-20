@@ -1,0 +1,161 @@
+erDiagram
+    PROJECT {
+        project_id id PK "project-<uuid>"
+        string name "required"
+        string creator "required"
+        string description "required"
+    }
+
+    MODULE {
+        module_id id PK "module-<uuid>"
+        string name "required"
+        string creator "required"
+        string description "required"
+        project_id project_id FK "required"
+    }
+
+    ROLE {
+        role_id id PK "role-<uuid>"
+        string name "required"
+        string description "required"
+    }
+
+    WORKER {
+        worker_id id PK "worker-<uuid>"
+        string name "required"
+        role_id role_id FK "required"
+        module_id module_id FK "required"
+        project_id project_id FK "required"
+        string workspace_path "<project>/<module>/<role>"
+    }
+
+    TASK {
+        task_id id PK "task-<uuid>"
+        string name "required"
+        object labels "optional map<string,string>"
+        role_id role_id FK "required"
+        project_id project_id FK "required"
+        module_id module_id FK "required"
+        string description "optional"
+        string trace_id "required"
+        task_status status "required"
+        worker_id worker_id FK "optional until claimed"
+        timestamp created_at
+        timestamp updated_at
+        string workspace_path "<worker.workspace_path>/<task_id>"
+        string agent_session_id "optional"
+    }
+
+    ROLE_MESSAGE_QUEUE {
+        role_queue_subject subject PK "c-<project_id>.<module_id>.<role_id>"
+        project_id project_id FK
+        module_id module_id FK
+        role_id role_id FK
+    }
+
+    TASK_MESSAGE_QUEUE {
+        task_queue_subject subject PK "t-<task_id>"
+        task_id task_id FK
+        string status "active or closed"
+        timestamp created_at
+        timestamp closed_at
+    }
+
+    MESSAGE_DELIVERY {
+        queue_subject subject
+        agent_msg message
+    }
+
+    MESSAGE_WAIT {
+        uuid id PK
+        task_id task_id FK
+        worker_id worker_id FK
+        string agent_session_id
+        uuid request_message_id FK
+        uuid response_message_id FK
+        endpoint expected_from
+        string expected_message_type
+        string status
+        timestamp created_at
+        timestamp expires_at
+    }
+
+    AGENT_MSG {
+        uuid id PK "hyphenated UUID"
+        task_id task_id FK "required"
+        string trace_id "required"
+        uuid in_reply_to FK "optional"
+        string message_type
+        timestamp created_at
+        queue_subject reply_to "role_queue_subject | task_queue_subject"
+        endpoint from "required"
+        endpoint to "required"
+        string content "required"
+        string action "optional enum: close"
+        task_md_file_name[] files "optional <task_id>_<seq>=1000000+.md"
+    }
+
+    ENDPOINT {
+        role_id role_id FK "required"
+        worker_id worker_id FK "optional"
+    }
+
+    TASK_MD_FILE {
+        task_md_file_name file_name PK "<task_id>_<seq_number>.md"
+        string parent_dir "<project>/<module>/<role>/<task_id>"
+        string storage "const: minio (configured bucket)"
+        task_id task_id FK
+        string checksum_sha256
+        int size_bytes
+        timestamp published_at
+        object fields_in_md_file "required"
+    }
+
+    FIELDS_IN_MD_FILE {
+        task_id task_id FK
+        timestamp created_at
+        string trace_id "required"
+        project_id project_id FK "required"
+        endpoint from "required"
+        endpoint to "required"
+        string subject "required"
+        agent_msg[] history "required"
+        string content "required"
+    }
+
+    %% Core entity hierarchy
+    PROJECT ||--o{ MODULE : "has"
+    PROJECT ||--o{ WORKER : "scopes"
+    MODULE ||--o{ WORKER : "contains"
+    ROLE ||--o{ WORKER : "instantiated by"
+    ROLE ||--o{ TASK : "assigned role"
+    PROJECT ||--o{ TASK : owns
+    MODULE ||--o{ TASK : contains
+    WORKER o|--o{ TASK : "executes"
+
+    %% NATS queues
+    PROJECT ||--o{ ROLE_MESSAGE_QUEUE : "subject prefix"
+    MODULE ||--o{ ROLE_MESSAGE_QUEUE : "subject segment"
+    ROLE ||--o{ ROLE_MESSAGE_QUEUE : "listens on"
+    TASK ||--o| TASK_MESSAGE_QUEUE : "runtime queue"
+
+    %% Messaging & endpoints
+    ROLE_MESSAGE_QUEUE o|--o{ MESSAGE_DELIVERY : carries
+    TASK_MESSAGE_QUEUE o|--o{ MESSAGE_DELIVERY : carries
+    AGENT_MSG ||--o{ MESSAGE_DELIVERY : payload
+    AGENT_MSG o|--o{ AGENT_MSG : replies
+    TASK ||--o{ MESSAGE_WAIT : parks
+    AGENT_MSG ||--o| MESSAGE_WAIT : request
+    AGENT_MSG o|--o| MESSAGE_WAIT : response
+    TASK ||--o{ AGENT_MSG : "task_id"
+    AGENT_MSG }o--|| ENDPOINT : "from / to"
+    ENDPOINT }o--|| ROLE : "role_id"
+    ENDPOINT }o--o| WORKER : "optional worker_id"
+
+    %% Persisted Markdown documents (MinIO)
+    TASK ||--o{ TASK_MD_FILE : "persists"
+    AGENT_MSG }o--o{ TASK_MD_FILE : "references via files[]"
+    TASK_MD_FILE ||--|| FIELDS_IN_MD_FILE : "renders"
+    FIELDS_IN_MD_FILE }o--|| PROJECT : "project_id"
+    FIELDS_IN_MD_FILE }o--|| ENDPOINT : "from / to"
+    FIELDS_IN_MD_FILE ||--o{ AGENT_MSG : "embeds history[]"

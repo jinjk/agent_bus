@@ -10,8 +10,8 @@ import nats
 from nats.errors import TimeoutError as NatsTimeout
 
 from .client import Agent, Document, RegistryError
-from .models_generated import AgentMsg
-from .protocol import ProtocolError, contained_file, validate_agent_msg
+from .models_generated import AgentMsg, MessageWait
+from .protocol import ProtocolError, contained_file, validate_agent_msg, validate_path_segment
 
 log = logging.getLogger(__name__)
 
@@ -46,6 +46,12 @@ class TaskContext:
         )
         self.path = agent.prefix + "/tasks/" + self.task_id
         rel_ws = task.get("workspace_path") or self.task_id
+        if task.get("workspace_path"):
+            segments = rel_ws.split("/")
+            if len(segments) != 4 or segments[-1] != self.task_id:
+                raise PermanentError("invalid task workspace")
+            for segment in segments:
+                validate_path_segment(segment)
         self.workspace_root = workspace_root.resolve()
         self.workspace = (self.workspace_root / rel_ws).resolve()
         # Keep doc_dir and input_dir aliases pointing inside the task workspace for harness compatibility.
@@ -59,6 +65,9 @@ class TaskContext:
         self.result: dict[str, Any] | None = None
         self.cancelled = False
         self.parked = False
+        self.final_published = False
+        self.finished = False
+        self.responses: list[AgentMsg] = []
         self.session_ref: str | None = task.get("agent_session_id")
 
     async def prepare(self) -> None:
@@ -87,6 +96,7 @@ class TaskContext:
         content: str | bytes,
         to_endpoint: dict[str, str] | None = None,
         history: list[dict[str, Any]] | None = None,
+        final: bool = False,
         key: str | None = None,
     ) -> dict[str, Any]:
         target_to = to_endpoint or (
@@ -106,10 +116,46 @@ class TaskContext:
             subject=subject,
             content=content,
             history=msg_history or [],
+            final_attempt=self.attempt if final else None,
             key=key or f"{self.task_id}:{self.attempt}",
         )
+        self.final_published = final
         self.result = published
         return published
+
+    async def request(
+        self, content: str, *, to: dict[str, str], timeout: int = 3600,
+        reply_to: str | None = None, key: str | None = None,
+    ) -> MessageWait:
+        """Park this attempt. Return from the handler and read responses on re-entry."""
+        msg = {"content": content, "to": to, "reply_to": reply_to or f"t-{self.task_id}"}
+        return (await self.request_many([msg], timeout=timeout, key=key))[0]
+
+    async def request_many(
+        self, requests: list[dict[str, Any]], *, timeout: int = 3600, key: str | None = None,
+    ) -> list[MessageWait]:
+        result = await self.transition(
+            "wait", {"requests": requests, "timeout": timeout}, key=key
+        )
+        self.parked = True
+        return [MessageWait.model_validate(wait) for wait in result["waits"]]
+
+    async def request_recheck(self, category: str, question: str) -> dict:
+        result = await self.transition("recheck", {"category": category, "question": question})
+        self.parked = True
+        return result
+
+    async def communication_history(self) -> list[dict]:
+        return (await self.agent.request("GET", self.path + "/history"))["items"]
+
+    async def session_rechecks(self) -> dict:
+        if self.session_ref is None:
+            return {"items": []}
+        return await self.agent.recheck_inbox(self.session_ref)
+
+    async def set_session(self, session_ref: str) -> None:
+        await self.transition("session", {"session_ref": session_ref})
+        self.session_ref = session_ref
 
     async def reply(
         self,
@@ -134,6 +180,9 @@ class TaskContext:
             "to": target_to,
             "content": content,
         }
+        if self.message is not None:
+            payload["in_reply_to"] = self.message.id
+            payload["message_type"] = "response"
         if files:
             payload["files"] = files
         if action:
@@ -143,9 +192,12 @@ class TaskContext:
     async def transition(
         self, action: str, body: dict[str, Any], *, key: str | None = None
     ) -> dict[str, Any]:
-        return await self.agent.request(
+        result = await self.agent.request(
             "POST", f"{self.path}/attempts/{self.attempt}/{action}", body, key=key
         )
+        if action in ("complete", "fail"):
+            self.finished = True
+        return result
 
 
 class Worker:
@@ -182,6 +234,7 @@ class Worker:
             while True:
                 if heartbeat.done():
                     heartbeat.result()
+                await self._poll_inbox(role_id, workspace_root, skill_files)
                 try:
                     messages = await sub.fetch(1, timeout=1)
                 except (NatsTimeout, asyncio.TimeoutError):
@@ -195,6 +248,23 @@ class Worker:
                 heartbeat.cancel()
                 await asyncio.gather(heartbeat, return_exceptions=True)
             await connection.close()
+
+    async def _poll_inbox(
+        self, role_id: str, workspace_root: Path, skill_files: list[Path]
+    ) -> None:
+        inbox = await self.agent.inbox(*self.agent.events)
+        for item in inbox["messages"]:
+            msg = AgentMsg.model_validate(item)
+            if msg.to.worker_id != self.agent.config.agent_id or msg.to.role_id != role_id:
+                continue
+            handler = self.agent.events.get(msg.message_type or "notification")
+            if handler:
+                await handler(msg)
+                await self.agent.acknowledge(msg.id)
+        for item in inbox["pending"]:
+            msg = AgentMsg.model_validate(item)
+            if msg.to.worker_id == self.agent.config.agent_id and msg.to.role_id == role_id:
+                await self._execute(msg, role_id, workspace_root, skill_files)
 
     async def _handle_delivery(
         self,
@@ -211,17 +281,35 @@ class Worker:
         if msg.to.role_id != role_id:
             await raw_msg.term()
             return
-        if msg.action == "close":
+        # Direct messages, including replies routed to a role, are delivered
+        # through the addressed inbox. Only fresh dispatches claim attempts.
+        if (
+            msg.action == "close" or msg.to.worker_id or msg.in_reply_to
+            or msg.message_type not in (None, "request")
+        ):
             await raw_msg.ack()
             return
+        await self._execute(msg, role_id, workspace_root, skill_files)
+        await raw_msg.ack()
+
+    async def _execute(
+        self, msg: AgentMsg, role_id: str, workspace_root: Path, skill_files: list[Path],
+    ) -> None:
         task = await self.agent.request(
             "GET", f"{self.agent.prefix}/tasks/{msg.task_id}"
         )
-        attempt_info = await self.agent.request(
-            "POST",
-            f"{self.agent.prefix}/tasks/{msg.task_id}/attempts",
-            {"worker_id": self.agent.config.agent_id},
-        )
+        if task.get("status") != "pending" or task.get("dispatch_message_id") not in (None, msg.id):
+            return
+        try:
+            attempt_info = await self.agent.request(
+                "POST",
+                f"{self.agent.prefix}/tasks/{msg.task_id}/attempts",
+                {"worker_id": self.agent.config.agent_id, "dispatch_message_id": msg.id},
+            )
+        except RegistryError as exc:
+            if exc.code == "LeaseConflict":
+                return
+            raise
         ctx = TaskContext(
             self.agent,
             task,
@@ -232,10 +320,25 @@ class Worker:
             skill_files,
             message=msg,
         )
-        await ctx.prepare()
-        if self.agent.handler is not None:
-            await self.agent.handler(ctx)
-        await raw_msg.ack()
+        ctx.responses = [AgentMsg.model_validate(item) for item in attempt_info.get("responses", [])]
+        if task.get("result_file_name"):
+            # A previous attempt published its final result before losing its lease.
+            await ctx.transition("complete", {})
+            return
+        try:
+            await ctx.prepare()
+            if self.agent.handler is not None:
+                await self.agent.handler(ctx)
+        except Exception as exc:
+            if ctx.parked or ctx.finished:
+                raise
+            log.exception("Task handler failed for %s", msg.task_id)
+            await ctx.transition("fail", {
+                "error": type(exc).__name__, "retryable": not isinstance(exc, PermanentError),
+            })
+            return
+        if ctx.final_published and not ctx.finished and not ctx.parked:
+            await ctx.transition("complete", {})
 
     def _skill_files(self, module: str, role: str) -> list[Path]:
         templates = self.agent.config.templates_dir
